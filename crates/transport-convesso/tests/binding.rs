@@ -1393,3 +1393,108 @@ async fn a_stranger_is_still_refused_while_revoked_devices_are_told() {
         other => panic!("a stranger is refused, not {:?}", other.err()),
     }
 }
+
+// ---------------------------------------------------------------------------
+// A session reopened after an idle close
+// ---------------------------------------------------------------------------
+
+/// Packets both ways on `dialled`/`accepted`, each arriving within `within`.
+async fn both_ways(dialled: &dyn Session, accepted: &dyn Session, within: Duration) {
+    dialled.send_packet(b"there").await.unwrap();
+    let there = tokio::time::timeout(within, accepted.recv_packet()).await;
+    assert!(
+        matches!(&there, Ok(Ok(packet)) if packet == b"there"),
+        "dialler to acceptor: {there:?}"
+    );
+    accepted.send_packet(b"back").await.unwrap();
+    let back = tokio::time::timeout(within, dialled.recv_packet()).await;
+    assert!(matches!(&back, Ok(Ok(packet)) if packet == b"back"), "acceptor to dialler: {back:?}");
+}
+
+/// **A session closed for idling and opened again after the direct path went
+/// stale carries both ways at once** (2026-11-27): the PC closed its session
+/// with Home Assistant after ten idle minutes, and for four minutes after every
+/// session it opened again carried one way only, until the channel reset for
+/// want of progress.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "slow: waits past convesso's key expiry; run with --ignored"]
+async fn a_session_opened_again_after_an_idle_close_carries_both_ways() {
+    let (_relay, network, founder, joiner) = pair().await;
+    let (dialled, accepted) = session(&founder, &joiner).await;
+    both_ways(dialled.as_ref(), accepted.as_ref(), PATIENCE).await;
+    // On the direct path, as the PC and Home Assistant were on one network.
+    tokio::time::timeout(PATIENCE, async {
+        while founder.path_to(&network.joiner.device_id()).await != Some(Path::Direct) {
+            both_ways(dialled.as_ref(), accepted.as_ref(), PATIENCE).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("the session takes the direct path");
+
+    // Closed as the idle sweep closes it, and quiet past the direct path's
+    // freshness and past convesso's keys, which only use renews: the PC's had
+    // been quiet for ten minutes.
+    dialled.close().await.unwrap();
+    drop((dialled, accepted));
+    tokio::time::sleep(convesso_core::session::KEYS_EXPIRE_AFTER + Duration::from_secs(20)).await;
+
+    let (dialled, accepted) = session(&founder, &joiner).await;
+    both_ways(dialled.as_ref(), accepted.as_ref(), Duration::from_secs(5)).await;
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        both_ways(dialled.as_ref(), accepted.as_ref(), Duration::from_secs(5)).await;
+    }
+}
+
+/// **A dial that has no answer closes the convesso session that carried it**
+/// (2026-11-27): left open, the next dial went out on the same session and
+/// waited the same, until the channel reset for want of progress; closed here,
+/// the next dial starts on a fresh handshake. The peer is told where its
+/// session still carries, and accepts the new handshake where it does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dial_with_no_answer_closes_what_carried_it() {
+    let relay = TestRelay::start().await;
+    let network = Network::on(&relay);
+    let founder = ConvessoTransport::bind(&network.founder, network.state.clone()).await.unwrap();
+    tokio::time::timeout(PATIENCE, founder.online()).await.unwrap();
+    // The joiner's key, held by a node that takes the OPEN and never answers.
+    let (_raw_node, raw, mut events) = raw_member(&network, &relay).await;
+    let founder_key: [u8; 32] = founder.transport_key().as_bytes().try_into().unwrap();
+    // The channel open first, as the PC and Home Assistant's was.
+    raw.send_message(
+        Address::parse(founder_key).unwrap(),
+        Frame::Close { id: 0, reason: Reason::Ordinary }.encode(),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(PATIENCE, async {
+        while let Some(event) = events.next().await {
+            if matches!(event, ContextEvent::Connected { .. }) {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the channel opens");
+    let key = network.joiner.transport_key().public_key();
+    tokio::time::timeout(PATIENCE, async {
+        while !founder.convesso_live_with(&key).await {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the channel is open on both sides before the dial");
+
+    let dialled = tokio::time::timeout(PATIENCE * 2, founder.connect(&key)).await.unwrap();
+    assert!(
+        matches!(&dialled, Err(Error::PeerUnreachable { cause: Some(cause) }) if cause.contains("no answer")),
+        "{:?}",
+        dialled.as_ref().map(|_| ())
+    );
+
+    assert!(
+        !founder.convesso_live_with(&key).await,
+        "the session that carried the unanswered dial is closed: the next dial handshakes afresh"
+    );
+}

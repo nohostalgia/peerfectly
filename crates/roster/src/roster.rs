@@ -225,6 +225,18 @@ pub enum AttestationAdmission {
         seq: u64,
     },
 
+    /// The attestation this node already holds, offered again: by signer and
+    /// body the same.
+    ///
+    /// Not a refusal, and not a regression. An admin sends the one it holds to
+    /// every session it opens, so that a device back in reach is dated at
+    /// once, and the device very often holds that one already. Said as a
+    /// regression, it filled the log with one, and a real one looked the same.
+    AlreadyHeld {
+        /// Its sequence number.
+        seq: u64,
+    },
+
     /// Refused, with the reason.
     Refused {
         /// Why.
@@ -1289,6 +1301,16 @@ impl Roster {
         }
 
         let seq = signed.body().seq;
+        // The one held, by signer and body: an Ed25519 signature over the same
+        // body by the same key is the same signature, so this is the same
+        // attestation, whatever bytes carried it.
+        if self
+            .attestation
+            .as_ref()
+            .is_some_and(|held| held.signer() == signed.signer() && held.body() == signed.body())
+        {
+            return AttestationAdmission::AlreadyHeld { seq };
+        }
         if self.attestation_seq.is_some_and(|held| seq <= held) {
             return AttestationAdmission::Refused { reason: Error::SnapshotSequenceRegressed };
         }
