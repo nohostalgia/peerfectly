@@ -1561,6 +1561,26 @@ fn an_older_attestation_is_refused_as_a_regression() {
     );
 }
 
+/// **The attestation held, offered again, is already held, not a regression**
+/// (2026-11-27): an admin sends the one it holds to every session it opens, and
+/// the device very often holds it already. One of the same sequence with a
+/// different body is still refused.
+#[test]
+fn the_attestation_held_offered_again_is_already_held() {
+    let history = linear(4);
+    let mut roster = Roster::new();
+    load(&mut roster, &history);
+    let held = history.attestation_at(5, 1, &["n3"]);
+    assert!(roster.offer_attestation(&held).is_accepted());
+
+    assert_eq!(roster.offer_attestation(&held), AttestationAdmission::AlreadyHeld { seq: 5 });
+    assert_eq!(
+        roster.offer_attestation(&history.attestation_at(5, 1, &["n2"])),
+        AttestationAdmission::Refused { reason: Error::SnapshotSequenceRegressed },
+        "the same sequence over other heads is not the one held"
+    );
+}
+
 /// A network long past its ceiling, compacting as it goes: the graph stays the
 /// size of the window, every root is still verified after each compaction, and
 /// the state is the one a node holding everything derives.

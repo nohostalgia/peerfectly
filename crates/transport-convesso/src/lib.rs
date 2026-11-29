@@ -6,6 +6,7 @@ pub mod error;
 pub mod frame;
 pub mod members;
 pub mod node;
+mod outbound;
 pub mod relay;
 pub mod session;
 pub mod wire;

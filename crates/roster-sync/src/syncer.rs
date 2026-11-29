@@ -696,6 +696,9 @@ impl Syncer {
             // misbehaved, and the answer is to catch up, which reconciliation is
             // already doing.
             AttestationAdmission::HeadsNotHeld { .. } => {}
+            // The one held, sent again by an admin on opening a session:
+            // nothing to keep, nothing to forward, nothing refused.
+            AttestationAdmission::AlreadyHeld { .. } => {}
             AttestationAdmission::Refused { reason } => {
                 reception.refusals.push(Refusal {
                     peer,

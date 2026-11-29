@@ -28,6 +28,7 @@ use transport::session::{CatchingUp, Path, RootsAfter, Session, Transport};
 use crate::error::{BuildError, Result};
 use crate::frame::{Frame, MAX_MESSAGE, OWN, Reason, SessionId, Stream, VERSION};
 use crate::members::{Gate, Members};
+use crate::outbound::Out;
 use crate::session::{DATAGRAM_ROOM, Live, SessionHandle};
 
 /// The convesso context every session of this binding runs in.
@@ -45,6 +46,10 @@ const TELL_AGAIN: Duration = Duration::from_secs(2);
 /// convesso's close code for a peer whose open was refused, and which holds no
 /// other session here.
 const CLOSE_REFUSED: u16 = 0x0102;
+/// convesso's close code for a peer a dial had no answer from, and which holds
+/// no other session here: what carried the dial is not carrying, and the next
+/// dial starts on a fresh handshake rather than on it.
+const CLOSE_NO_ANSWER: u16 = 0x0103;
 /// How long a refused peer's session is kept for the refusal to reach it:
 /// less than any dialler rests before it tries again.
 const REFUSED_GRACE: Duration = Duration::from_secs(5);
@@ -120,19 +125,6 @@ struct Dial {
     peer: PeerId,
     /// Where the answer goes.
     answer: oneshot::Sender<Answer>,
-}
-
-/// Something to send, in order, from a task that may wait.
-///
-/// The readers never wait on the node to send: the node may be waiting on them
-/// to read, and the two would wait on each other.
-enum Out {
-    /// A frame, as a reliable message.
-    Message(Address, Vec<u8>),
-    /// A frame back to a peer the node holds keys for.
-    Reply(PeerId, Vec<u8>),
-    /// The session with a peer, closed.
-    Close(PeerId, u16),
 }
 
 /// What the access policy is decided from, kept beside the sessions so the
@@ -217,7 +209,7 @@ struct Shared {
     accepted_from: std::sync::Mutex<HashMap<PeerId, SessionId>>,
     dials: std::sync::Mutex<HashMap<SessionId, Dial>>,
     incoming: mpsc::Sender<Arc<Live>>,
-    outbound: mpsc::UnboundedSender<Out>,
+    outbound: Arc<crate::outbound::Outbound>,
     addresses: std::sync::Mutex<Vec<String>>,
     /// The relay the node is on now, if any.
     relay: std::sync::Mutex<Option<RelayLocation>>,
@@ -354,6 +346,15 @@ impl ConvessoTransport {
         Ok(transport)
     }
 
+    /// Whether convesso holds a session with keys to the holder of `key`: what
+    /// a test asks to see that a dial left nothing behind to be used again.
+    #[cfg(feature = "fixture")]
+    pub async fn convesso_live_with(&self, key: &PublicKey) -> bool {
+        let Ok(bytes) = <[u8; 32]>::try_from(key.as_bytes()) else { return false };
+        let Ok(address) = Address::parse(bytes) else { return false };
+        self.shared.context.is_live(address.peer_id()).await.unwrap_or(false)
+    }
+
     /// [`Self::bind`], with convesso resolving the relay's host through
     /// `resolver` rather than the system: for tests of a name that resolves
     /// late, which the system's resolver cannot be made to do.
@@ -418,11 +419,12 @@ impl ConvessoTransport {
         );
 
         let (incoming, accepted) = mpsc::channel(limits::MAX_PENDING_DIALS);
-        let (outbound, queued) = mpsc::unbounded_channel();
+        let wire: Arc<crate::wire::Wire> = Arc::default();
+        let outbound = Arc::new(crate::outbound::Outbound::new(context.clone(), Arc::clone(&wire)));
         let shared = Arc::new(Shared {
             node,
             context,
-            wire: Arc::default(),
+            wire,
             members,
             state: Mutex::new(state.clone()),
             evidence: std::sync::Mutex::new(Vec::new()),
@@ -455,7 +457,6 @@ impl ConvessoTransport {
         let tasks = vec![
             tokio::spawn(read_node_events(Arc::clone(&shared), node_events)),
             tokio::spawn(read_context_events(Arc::clone(&shared), context_events)),
-            tokio::spawn(send_queued(shared.context.clone(), Arc::clone(&shared.wire), queued)),
         ];
         Ok(Self { shared, accepted: Mutex::new(accepted), tasks })
     }
@@ -562,6 +563,7 @@ impl Transport for ConvessoTransport {
             return Err(Error::PeerUnreachable { cause: Some(cause.to_string()) });
         }
 
+        let mut unanswered = false;
         let outcome = match tokio::time::timeout(DIAL_PATIENCE, answered).await {
             Ok(Ok(Answer::Accepted(evidence))) => {
                 match judged_catching_up(shared, peer, address, id, &evidence).await {
@@ -581,15 +583,32 @@ impl Transport for ConvessoTransport {
             Ok(Err(_)) => Err(Error::PeerUnreachable {
                 cause: Some("the node stopped while dialling".to_owned()),
             }),
-            Err(_) => Err(Error::PeerUnreachable {
-                cause: Some(format!("no answer within {}s", DIAL_PATIENCE.as_secs())),
-            }),
+            Err(_) => {
+                unanswered = true;
+                Err(Error::PeerUnreachable {
+                    cause: Some(format!("no answer within {}s", DIAL_PATIENCE.as_secs())),
+                })
+            }
         };
         if let Err(error) = outcome {
             forget();
             if error.is_membership_refusal() {
                 let close = Frame::Close { id, reason: reason_of(&error) }.encode();
-                let _ = shared.outbound.send(Out::Message(address, close));
+                shared.outbound.send(Out::Message(address, close));
+            }
+            // No answer at all: the convesso session that carried the dial is
+            // not carrying. Left alone, the next dial goes out on it again and
+            // waits the same, until its channel resets for want of progress;
+            // closed, the next dial starts on a fresh handshake. Only where no
+            // other session of this node's is with the peer, which would go
+            // with it (found between a PC and Home Assistant, which for four
+            // minutes kept each other's dials unanswered, 2026-11-27).
+            let alone = verdict.as_ref().is_ok_and(|device| self.live_with(device).is_empty());
+            // At once, not through the outbound queue: what waits there for
+            // this peer is what is not carrying, and a close behind it would
+            // wait the same.
+            if unanswered && alone {
+                let _ = shared.context.close(address.peer_id(), CLOSE_NO_ANSWER).await;
             }
             return Err(error);
         }
@@ -600,7 +619,7 @@ impl Transport for ConvessoTransport {
                 let refusal =
                     verdict.err().as_ref().and_then(error_or).unwrap_or(Error::NotAMember);
                 let close = Frame::Close { id, reason: reason_of(&refusal) }.encode();
-                let _ = shared.outbound.send(Out::Message(address, close));
+                shared.outbound.send(Out::Message(address, close));
                 Err(refusal)
             }
         }
@@ -722,11 +741,11 @@ impl Transport for ConvessoTransport {
             if holds.ok() != Some(live.device()) {
                 live.shut(Error::ClosedOnMembershipLoss);
                 let close = Frame::Close { id: live.id, reason: Reason::MembershipLost };
-                let _ = shared.outbound.send(Out::Message(live.address, close.encode()));
+                shared.outbound.send(Out::Message(live.address, close.encode()));
             } else if live.inbound() && !allowed(shared, &live.device(), &shown) {
                 live.shut(Error::NotAllowed);
                 let close = Frame::Close { id: live.id, reason: Reason::NotAllowed };
-                let _ = shared.outbound.send(Out::Message(live.address, close.encode()));
+                shared.outbound.send(Out::Message(live.address, close.encode()));
             }
         }
     }
@@ -767,7 +786,7 @@ impl Transport for ConvessoTransport {
                     // A changed policy closes what it no longer allows.
                     live.shut(Error::NotAllowed);
                     let close = Frame::Close { id: live.id, reason: Reason::NotAllowed };
-                    let _ = shared.outbound.send(Out::Message(live.address, close.encode()));
+                    shared.outbound.send(Out::Message(live.address, close.encode()));
                     leaving.insert(live.peer);
                     continue;
                 }
@@ -778,14 +797,14 @@ impl Transport for ConvessoTransport {
                 {
                     live.shut(Error::ClosedOnMembershipLoss);
                     let close = Frame::Close { id: live.id, reason: Reason::MembershipLost };
-                    let _ = shared.outbound.send(Out::Message(live.address, close.encode()));
+                    shared.outbound.send(Out::Message(live.address, close.encode()));
                     leaving.insert(live.peer);
                 }
             }
             sessions.retain(|_, live| live.closure().is_none());
         }
         for peer in leaving {
-            let _ = shared.outbound.send(Out::Close(peer, CLOSE_MEMBERSHIP));
+            shared.outbound.send(Out::Close(peer, CLOSE_MEMBERSHIP));
         }
         ensure_readers(shared);
         follow_relay(shared, &state.params).await;
@@ -1071,38 +1090,6 @@ fn refresh_addresses(shared: &Arc<Shared>) {
     });
 }
 
-/// Sends what the readers and the transport queued, in order: each frame cut
-/// to what its peer takes.
-async fn send_queued(
-    context: Context,
-    wire: Arc<crate::wire::Wire>,
-    mut queued: mpsc::UnboundedReceiver<Out>,
-) {
-    while let Some(out) = queued.recv().await {
-        match out {
-            Out::Message(address, bytes) => {
-                let _sending = wire.sending(&address.peer_id()).await;
-                for piece in wire.messages(&address.peer_id(), bytes) {
-                    if context.send_message(address, piece).await.is_err() {
-                        break;
-                    }
-                }
-            }
-            Out::Reply(peer, bytes) => {
-                let _sending = wire.sending(&peer).await;
-                for piece in wire.messages(&peer, bytes) {
-                    if context.send_message_to_peer(peer, piece).await.is_err() {
-                        break;
-                    }
-                }
-            }
-            Out::Close(peer, code) => {
-                let _ = context.close(peer, code).await;
-            }
-        }
-    }
-}
-
 /// Sends one frame to `address` now, cut to what its peer takes.
 async fn send_framed(
     shared: &Shared,
@@ -1250,7 +1237,7 @@ fn answer_dial(shared: &Shared, id: SessionId, peer: &PeerId, answer: Answer) {
             sessions.remove(&id);
         }
         let close = Frame::Close { id, reason: Reason::Ordinary }.encode();
-        let _ = shared.outbound.send(Out::Reply(*peer, close));
+        shared.outbound.send(Out::Reply(*peer, close));
     }
 }
 
@@ -1339,7 +1326,7 @@ fn held_for_roots(
     );
     drop(held);
     let behind = Frame::Behind { id, root }.encode();
-    let _ = shared.outbound.send(Out::Reply(peer, behind));
+    shared.outbound.send(Out::Reply(peer, behind));
     true
 }
 
@@ -1365,7 +1352,7 @@ fn answer_behind(shared: &Shared, peer: PeerId, id: SessionId, root: [u8; 32]) {
     if !first {
         return;
     }
-    let outbound = shared.outbound.clone();
+    let outbound = Arc::clone(&shared.outbound);
     // As many as the peer puts back together in one frame.
     let room = crate::frame::MAX_ROOTS
         .min(shared.wire.limits(&peer).frame_len().saturating_sub(crate::frame::PAYLOAD_HEADER));
@@ -1374,7 +1361,7 @@ fn answer_behind(shared: &Shared, peer: PeerId, id: SessionId, root: [u8; 32]) {
         // Whole roots fitting one frame are the source's to choose: cut here,
         // the last would be half a root, and the rest unreadable with it.
         if roots.len() <= room {
-            let _ = outbound.send(Out::Reply(peer, Frame::Roots { id, roots }.encode()));
+            outbound.send(Out::Reply(peer, Frame::Roots { id, roots }.encode()));
         }
     });
 }
@@ -1440,7 +1427,7 @@ fn key_shown_by(peer: &PeerId, evidence: &[u8]) -> Option<(PublicKey, Address)> 
 /// the close overtakes the refusal, and the peer is told nothing. A member
 /// refused for want of room keeps its session, and opens again on it.
 fn refused(shared: &Arc<Shared>, peer: PeerId, id: SessionId, reason: Reason) {
-    let _ = shared.outbound.send(Out::Reply(peer, Frame::Refuse { id, reason }.encode()));
+    shared.outbound.send(Out::Reply(peer, Frame::Refuse { id, reason }.encode()));
     if reason == Reason::Ordinary {
         return;
     }
@@ -1460,7 +1447,7 @@ fn refused(shared: &Arc<Shared>, peer: PeerId, id: SessionId, reason: Reason) {
             latest
         });
         if latest && !speaks_to(&shared, &peer) {
-            let _ = shared.outbound.send(Out::Close(peer, CLOSE_REFUSED));
+            shared.outbound.send(Out::Close(peer, CLOSE_REFUSED));
         }
     });
 }
@@ -1507,7 +1494,7 @@ fn opened(
             if let Some(revocation) = revoked {
                 refuse(Reason::Revoked);
                 let notice = Frame::Notice { revocation }.encode();
-                let _ = shared.outbound.send(Out::Reply(peer, notice));
+                shared.outbound.send(Out::Reply(peer, notice));
                 return;
             }
             if !(may_catch_up && held_for_roots(shared, peer, version, id, evidence)) {
@@ -1542,7 +1529,7 @@ fn opened(
         // longer reads (`convesso-reach` 5.4).
         if older.shut(Error::ClosedByPeer) {
             let close = Frame::Close { id: older.id, reason: Reason::Ordinary }.encode();
-            let _ = shared.outbound.send(Out::Reply(peer, close));
+            shared.outbound.send(Out::Reply(peer, close));
         }
     }
     drop(sessions);
@@ -1555,7 +1542,7 @@ fn opened(
         return;
     }
     let accept = Frame::Accept { id, limits: OWN, evidence: own_evidence(shared) };
-    let _ = shared.outbound.send(Out::Reply(peer, accept.encode()));
+    shared.outbound.send(Out::Reply(peer, accept.encode()));
 }
 
 /// A reliable message from `peer`.
@@ -1604,7 +1591,7 @@ async fn on_message(shared: &Arc<Shared>, peer: PeerId, data: &[u8]) {
         // judged in a bounded queue and checks the signature before acting on
         // anything it says (offline-founder design §16).
         Some(Frame::Notice { revocation }) => {
-            let _ = shared.outbound.send(Out::Reply(peer, Frame::Noticed.encode()));
+            shared.outbound.send(Out::Reply(peer, Frame::Noticed.encode()));
             let handler = shared.notices.read().ok().and_then(|held| held.clone());
             if let Some(handler) = handler {
                 handler(revocation);
@@ -1663,7 +1650,7 @@ fn unknown_session(shared: &Shared, peer: PeerId, id: SessionId) {
     });
     if due {
         let close = Frame::Close { id, reason: Reason::Ordinary }.encode();
-        let _ = shared.outbound.send(Out::Reply(peer, close));
+        shared.outbound.send(Out::Reply(peer, close));
     }
 }
 
