@@ -463,7 +463,7 @@ fn user_of(token: HANDLE) -> Result<String, Refusal> {
 }
 
 /// A SID as the text everything here compares.
-fn rendered_sid(sid: PSID) -> Result<String, Refusal> {
+pub(crate) fn rendered_sid(sid: PSID) -> Result<String, Refusal> {
     let mut rendered: windows_sys::core::PWSTR = core::ptr::null_mut();
     // SAFETY: the SID is valid for the call; what comes back is ours to free.
     let ok = unsafe { ConvertSidToStringSidW(sid, &raw mut rendered) };

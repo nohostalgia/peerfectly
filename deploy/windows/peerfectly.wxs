@@ -41,6 +41,27 @@
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
 
+    <!-- %ProgramData%\peerfectly, where the service keeps the networks, made
+         here so that no other account can make it first: any account may create
+         a directory under %ProgramData% and would own it. The access control is
+         the one the service makes it with (ONLY_THE_SYSTEM_AND_ADMINISTRATORS in
+         crates/windows-daemon/src/platform/protected.rs), and the service
+         verifies it at every start, its owner included.
+
+         No owner in the SDDL, on purpose: over a directory somebody else made
+         first this sets the access control but leaves that account the owner,
+         and the service then refuses the directory rather than trusting a tree
+         it did not make. Permanent: the networks are not the installer's, and an
+         uninstall never removes them. -->
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="STATEFOLDER" Name="peerfectly" />
+    </StandardDirectory>
+    <Component Id="State" Directory="STATEFOLDER" Guid="B139057F-FB09-4FE2-844F-700F22E075A8" Permanent="yes">
+      <CreateFolder>
+        <PermissionEx Sddl="D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)" />
+      </CreateFolder>
+    </Component>
+
     <ComponentGroup Id="Programs" Directory="INSTALLFOLDER">
       <Component Id="Daemon">
         <File Id="peerfectlyd.exe" Source="$(Stage)\peerfectlyd.exe" KeyPath="yes" />
@@ -83,6 +104,7 @@
 
     <Feature Id="Main" Title="peerfectly" Level="1">
       <ComponentGroupRef Id="Programs" />
+      <ComponentRef Id="State" />
     </Feature>
 
     <!-- Registering. Deferred and not impersonated, so it runs as the system,

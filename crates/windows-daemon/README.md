@@ -440,6 +440,34 @@ this machine is the network's only admin. Each person's entry starting the
 tray at login is left behind, pointing at a program that is gone, and Windows
 skips it silently.
 
+**When the service refuses its data directory.** At every start the service
+verifies `%ProgramData%\peerfectly`, and `logs` inside it, before it reads a
+byte. Each must be:
+- a real directory, not a junction or a link;
+- owned by the system or by administrators;
+- carrying exactly the access control the installer gives it.
+
+Any account may create a directory under `%ProgramData%`, and its maker owns
+it. A directory made before the installer ran may therefore be somebody else's,
+holding files of their choosing. So the service refuses it and says why. It
+never repairs it, because that would launder a tree somebody planted into one
+the service trusts.
+
+The remedy depends on what is inside.
+- **Not known to be peerfectly's own**, for example a directory there before
+  peerfectly was ever installed: an administrator deletes it and reinstalls.
+- **Known to hold this machine's own networks**, for example one an older build
+  made while running in the foreground as a person: an administrator can give it
+  back to the system instead. Look at what is inside first. Then, in an elevated
+  console:
+
+  ```powershell
+  icacls "$env:ProgramData\peerfectly" /setowner "NT AUTHORITY\SYSTEM" /T
+  icacls "$env:ProgramData\peerfectly" /inheritance:r /grant:r "NT AUTHORITY\SYSTEM:(OI)(CI)F" "BUILTIN\Administrators:(OI)(CI)F"
+  ```
+
+  Then remove any other entry `icacls` still lists, and start the service.
+
 ## Deliberately elsewhere
 
 | Deferred | To |
