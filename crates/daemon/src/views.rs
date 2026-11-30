@@ -288,6 +288,14 @@ fn status_of(network: &Network) -> Block {
     block.line("infrastructure", infrastructure(network));
     // **Said, with where the domain goes** (F-26): the names of a network whose
     // suffix this machine already sends elsewhere are not answered here.
+    // **Said, because it is the promise people assume** (F-27): that revoking a
+    // stolen laptop makes it stop working everywhere.
+    if network.windowless {
+        block.line(
+            "freshness",
+            "no window: a revocation does not bind on a device cut off from the network",
+        );
+    }
     if let Some(why) = &network.names_withheld {
         block.line("names", format!("not answered on this device: {why}; addresses still work"));
     }
@@ -568,6 +576,7 @@ mod tests {
             relay_leaving: None,
             relay_moved: None,
             names_withheld: None,
+            windowless: false,
             ipv4_block: Some("100.64.0.0/10".to_owned()),
             accused: Vec::new(),
             peers,
@@ -597,6 +606,18 @@ mod tests {
 
         moving.relay_leaving = None;
         assert!(!infrastructure(&moving).contains("old.example"), "nothing, after the end");
+    }
+
+    /// **A network without a window says what that costs** (F-27).
+    #[test]
+    fn a_windowless_network_says_so() {
+        let mut report = two_networks();
+        assert!(!report.to_string().contains("no window"));
+        if let Some(casa) = report.networks.first_mut() {
+            casa.windowless = true;
+        }
+        let drawn = report.to_string();
+        assert!(drawn.contains("a revocation does not bind on a device cut off"), "{drawn}");
     }
 
     /// **Names not answered here are said, with why** (F-26).

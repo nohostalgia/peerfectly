@@ -647,6 +647,10 @@ pub struct Network {
     /// suffix would take, and where it goes (F-26).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub names_withheld: Option<String>,
+    /// Whether the network has no freshness window: a revocation then does
+    /// not bind on a device cut off from the network (F-27).
+    #[serde(default)]
+    pub windowless: bool,
     /// The network's IPv4 block, `a.b.c.d/len`, once the parameters are known:
     /// every device's address is its base plus the device's offset.
     #[serde(default)]
@@ -3332,6 +3336,7 @@ mod tests {
             relay_leaving: None,
             relay_moved: None,
             names_withheld: None,
+            windowless: false,
             ipv4_block: Some("100.64.0.0/10".to_owned()),
             accused: Vec::new(),
             peers: vec![Peer {

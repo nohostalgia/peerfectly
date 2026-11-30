@@ -66,6 +66,7 @@ fn report() -> Report {
             at: 1_758_200_000_000,
         }),
         names_withheld: None,
+        windowless: false,
         ipv4_block: Some("100.83.0.0/16".to_owned()),
         // Every act a branch can show, two to an equivocation.
         accused: vec![
@@ -186,6 +187,7 @@ fn report() -> Report {
         relay_leaving: None,
         relay_moved: None,
         names_withheld: None,
+        windowless: false,
         ipv4_block: None,
         accused: vec![Accused {
             device: named(Some("build-box"), "5f6a-7b8c-9d0e-1f2a"),

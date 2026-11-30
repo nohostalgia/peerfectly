@@ -2542,6 +2542,7 @@ impl Service {
                 relay_leaving: None,
                 relay_moved: None,
                 names_withheld: None,
+                windowless: false,
                 ipv4_block: None,
                 accused: Vec::new(),
                 peers: Vec::new(),
@@ -2637,6 +2638,7 @@ impl Service {
                 }
             }),
             relay_moved: node.relay_moved(&state.params),
+            windowless: state.params.snapshot_window == 0,
             names_withheld: network.names_withheld().map(|domain| {
                 format!("{} is already sent through {}", domain.domain, domain.through)
             }),

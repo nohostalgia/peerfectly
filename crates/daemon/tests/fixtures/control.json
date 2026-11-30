@@ -496,7 +496,8 @@
             },
             "revoked_count": 1,
             "standing": "Current",
-            "tunnel": "Up"
+            "tunnel": "Up",
+            "windowless": false
           },
           {
             "accused": [
@@ -598,7 +599,8 @@
                 }
               }
             },
-            "tunnel": "Down"
+            "tunnel": "Down",
+            "windowless": false
           }
         ],
         "note": "the other machine confirmed the relay",

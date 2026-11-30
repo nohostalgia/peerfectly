@@ -2178,6 +2178,16 @@ fn founding_from(
     rest: &[String],
     founder: &mut dyn FnMut() -> Result<daemon::control::FounderPublic, String>,
 ) -> Result<daemon::control::Command, String> {
+    founding_with(rest, founder, &mut window_asked_at_the_terminal)
+}
+
+/// As [`founding_from`], with `ask` deciding the freshness window when
+/// `--window` was not given: `Some(days)`, or `None` for none.
+fn founding_with(
+    rest: &[String],
+    founder: &mut dyn FnMut() -> Result<daemon::control::FounderPublic, String>,
+    ask: &mut dyn FnMut() -> Result<Option<u32>, String>,
+) -> Result<daemon::control::Command, String> {
     use daemon::control::Command;
 
     // The network's name, which is this machine's own name for it. The device's
@@ -2233,17 +2243,24 @@ fn founding_from(
     }
 
     // None unless asked for, and said what it buys when it is.
+    // Asked, never assumed (F-27): how long a revocation may take to bind on a
+    // device cut off is the network's to choose, and no window at all is a
+    // choice written out.
     let window_days = match option(rest, "--window") {
+        Some(none) if none == "none" => {
+            println!("no freshness window: {NO_WINDOW_SENTENCE}");
+            println!();
+            None
+        }
         Some(days) => {
-            let days: u32 =
-                days.parse().ok().filter(|days| *days > 0).ok_or_else(|| {
-                    format!("`{days}` is not a number of days. Nothing was signed.")
-                })?;
+            let days: u32 = days.parse().ok().filter(|days| *days > 0).ok_or_else(|| {
+                format!("`{days}` is not a number of days, nor `none`. Nothing was signed.")
+            })?;
             println!("a freshness window of {days} days: {WINDOW_SENTENCE}");
             println!();
             Some(days)
         }
-        None => None,
+        None => ask()?,
     };
 
     // Last, once everything typed has been read and found usable: the words are
@@ -2419,14 +2436,64 @@ const FOUND_OPTIONS: [&str; 6] =
 /// How `found` is spelled, in one place so the usage and the refusal agree.
 const FOUND_USAGE: &str = "peerfectly found <network> [--name N] [--suffix S] \
                            [--relay HOST | https://HOST:PORT | KEY@HOST:PORT] \
-                           [--ipv4-range A.B.C.D/N | --devices N] [--window DAYS]";
+                           [--ipv4-range A.B.C.D/N | --devices N] [--window DAYS | none]";
 
 /// What a freshness window buys, said when one is asked for.
 const WINDOW_SENTENCE: &str = "with a window, a device that hears nothing signed by an admin for \
                                that long turns cautious: a cut-off island stops trusting a \
                                device revoked elsewhere, and stops working until it hears \
-                               again. A network with an admin on every island wants none, \
-                               which is the default.";
+                               again.";
+
+/// What no window gives up, said when it is chosen.
+const NO_WINDOW_SENTENCE: &str = "a device cut off from every admin keeps trusting a device revoked \
+                                  elsewhere for as long as it stays cut off: a revocation does \
+                                  not bind on it until it hears again.";
+
+/// The two profiles founding offers, as (key, days, what it is for).
+const WINDOW_PROFILES: [(&str, u32, &str); 2] = [
+    ("1", 14, "home and travel: phones and laptops that go away for days"),
+    ("2", 1, "always-on servers: machines that are never legitimately cut off"),
+];
+
+/// The profile an answer names: its days, or nothing for an answer that is
+/// not one.
+fn window_choice(answer: &str) -> Option<u32> {
+    let answer = answer.trim();
+    WINDOW_PROFILES.iter().find(|(key, _, _)| *key == answer).map(|(_, days, _)| *days)
+}
+
+/// Asks which window, where a person is at a terminal; refuses where nobody is.
+fn window_asked_at_the_terminal() -> Result<Option<u32>, String> {
+    use std::io::{IsTerminal as _, Write as _};
+
+    if !std::io::stdin().is_terminal() {
+        return Err("how long a revocation may take to bind on a cut-off device is not said: \
+                    give --window DAYS (14 for home and travel, 1 for always-on servers), or \
+                    --window none. Nothing was signed."
+            .to_owned());
+    }
+    println!("How long may a device go without hearing from an admin? {WINDOW_SENTENCE}");
+    for (key, days, meant) in WINDOW_PROFILES {
+        let unit = if days == 1 { "day" } else { "days" };
+        println!("  {key}  {days} {unit} — {meant}");
+    }
+    println!("  (no window at all is written out: --window none)");
+    for _ in 0..3 {
+        print!("choose 1 or 2: ");
+        if std::io::stdout().flush().is_err() {
+            break;
+        }
+        let mut answer = String::new();
+        if std::io::stdin().read_line(&mut answer).is_err() {
+            break;
+        }
+        if let Some(days) = window_choice(&answer) {
+            println!();
+            return Ok(Some(days));
+        }
+    }
+    Err("no window was chosen. Nothing was signed.".to_owned())
+}
 
 /// This device's name: the one a person gave, or one made from the machine's.
 ///
@@ -2706,7 +2773,6 @@ mod tests {
         assert_eq!(named_after(None), None);
     }
 
-    use super::founding_from;
 
     fn words(text: &str) -> Vec<String> {
         text.split_whitespace().map(str::to_owned).collect()
@@ -2721,7 +2787,7 @@ mod tests {
 
     #[test]
     fn found_takes_an_ipv4_range() {
-        let command = founding_from(
+        let command = founded_quietly(
             &words("casa --suffix casa.internal --ipv4-range 10.42.0.0/16"),
             &mut held,
         )
@@ -2731,18 +2797,19 @@ mod tests {
 
     #[test]
     fn found_without_the_flag_asks_for_the_default() {
-        let command = founding_from(&words("casa"), &mut held).unwrap();
+        let command = founded_quietly(&words("casa"), &mut held).unwrap();
         assert_eq!(range_of(&command), None);
     }
 
     #[test]
     fn found_takes_how_many_devices_or_a_block_and_not_both() {
-        let command = founding_from(&words("casa --devices 500"), &mut held).unwrap();
+        let command = founded_quietly(&words("casa --devices 500"), &mut held).unwrap();
         assert!(matches!(command, Command::Found { devices: Some(500), ipv4_range: None, .. }));
-        let both = founding_from(&words("casa --devices 500 --ipv4-range 10.42.0.0/16"), &mut held);
+        let both =
+            founded_quietly(&words("casa --devices 500 --ipv4-range 10.42.0.0/16"), &mut held);
         assert!(both.unwrap_err().contains("one or the other"));
         assert!(
-            founding_from(&words("casa --devices none"), &mut held)
+            founded_quietly(&words("casa --devices none"), &mut held)
                 .unwrap_err()
                 .contains("not a number")
         );
@@ -2751,7 +2818,8 @@ mod tests {
 
     #[test]
     fn a_range_that_is_not_allowed_is_refused_before_the_daemon_is_asked() {
-        let refusal = founding_from(&words("casa --ipv4-range 8.8.8.0/24"), &mut held).unwrap_err();
+        let refusal =
+            founded_quietly(&words("casa --ipv4-range 8.8.8.0/24"), &mut held).unwrap_err();
         assert!(
             refusal.contains("8.8.8.0/24") && refusal.contains("Nothing was signed"),
             "{refusal}"
@@ -2803,6 +2871,15 @@ mod tests {
         assert!(super::FOUND_USAGE.contains("--window"));
     }
 
+    /// A founding from `rest`, where a person asked would choose home and
+    /// travel.
+    fn founded_quietly(
+        rest: &[String],
+        founder: &mut dyn FnMut() -> Result<daemon::control::FounderPublic, String>,
+    ) -> Result<Command, String> {
+        super::founding_with(rest, founder, &mut || Ok(super::window_choice("1")))
+    }
+
     fn window_of(command: &Command) -> Option<u32> {
         match command {
             Command::Found { window_days, .. } => *window_days,
@@ -2811,14 +2888,26 @@ mod tests {
     }
 
     #[test]
-    fn a_default_founding_sets_no_window_and_one_is_taken_when_asked() {
-        assert_eq!(window_of(&founding_from(&words("casa"), &mut held).unwrap()), None);
+    fn a_founding_asks_for_a_window_and_none_is_written_out() {
+        // Asked, and the profile chosen is the window (F-27).
+        assert_eq!(window_of(&founded_quietly(&words("casa"), &mut held).unwrap()), Some(14));
+        assert_eq!(super::window_choice("2"), Some(1), "always-on servers");
+        assert_eq!(super::window_choice("3"), None, "not a profile");
+        // No window is a choice written out, never a default.
         assert_eq!(
-            window_of(&founding_from(&words("casa --window 7"), &mut held).unwrap()),
+            window_of(&founded_quietly(&words("casa --window none"), &mut held).unwrap()),
+            None
+        );
+        let refused = super::founding_with(&words("casa"), &mut held, &mut || {
+            Err("no window was chosen".to_owned())
+        });
+        assert!(refused.is_err(), "nobody to ask, nothing given: refused");
+        assert_eq!(
+            window_of(&founded_quietly(&words("casa --window 7"), &mut held).unwrap()),
             Some(7)
         );
         assert!(
-            founding_from(&words("casa --window 0"), &mut held).is_err(),
+            founded_quietly(&words("casa --window 0"), &mut held).is_err(),
             "zero is no window, said as none"
         );
     }
@@ -2956,13 +3045,13 @@ mod tests {
             "1c23b31d465a430ab24cc9e7990dd18ed67800950f7c3d035c3f6cb7747e5a89@relay.example:8443";
         for relay in [written, "relay.example", "https://relay.example:9443"] {
             let command =
-                founding_from(&words(&format!("casa --relay {relay}")), &mut held).unwrap();
+                founded_quietly(&words(&format!("casa --relay {relay}")), &mut held).unwrap();
             assert_eq!(Some(relay.to_owned()), relay_of(&command));
         }
         let refusal =
-            founding_from(&words("casa --relay relay.example:8443"), &mut held).unwrap_err();
+            founded_quietly(&words("casa --relay relay.example:8443"), &mut held).unwrap_err();
         assert!(refusal.contains("host of its peerfectly relay container"), "{refusal}");
-        assert_eq!(None, relay_of(&founding_from(&words("casa"), &mut held).unwrap()));
+        assert_eq!(None, relay_of(&founded_quietly(&words("casa"), &mut held).unwrap()));
     }
 
     /// An option found does not take is refused, rather than ignored and found
@@ -2971,7 +3060,7 @@ mod tests {
     fn an_option_found_does_not_take_is_refused() {
         for flags in ["--relays r.example", "--colour blue", "--now"] {
             let refusal =
-                founding_from(&words(&format!("casa --relay relay.example {flags}")), &mut held)
+                founded_quietly(&words(&format!("casa --relay relay.example {flags}")), &mut held)
                     .unwrap_err();
             assert!(refusal.contains("is not an option of found"), "{refusal}");
         }
