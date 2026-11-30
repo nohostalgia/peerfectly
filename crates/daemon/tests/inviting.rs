@@ -462,3 +462,61 @@ async fn a_base_that_does_not_make_its_root_is_refused() {
     assert!(Log::at(joiner_paths.roster()).read().unwrap().is_empty(), "nothing of it was written");
     task.abort();
 }
+
+/// **Nothing that can be checked only once it is all in is taken before the
+/// anchor's root** (F-25): a delivery that opens with the parts of a base is
+/// refused at its first message, however genuine the base, and the device goes
+/// on waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_base_sent_before_the_anchors_root_is_refused_at_once() {
+    let relay = TestRelay::start().await;
+    let url = relay.written();
+    let admin_home = tempfile::tempdir().unwrap();
+    let admin_paths = Paths::under(admin_home.path());
+    let (admin, _state) = founded(&admin_paths, &url);
+    let (roster, base) = compacted(&admin, &admin_paths);
+    let mut window = roster.retained_operations();
+    let state = roster.state().unwrap();
+    let record = Record::issue(
+        &url,
+        state.network,
+        state.params.ipv4_range(),
+        anchor(&admin),
+        invited(),
+        1,
+        1_000_000,
+    )
+    .unwrap();
+
+    let joiner_home = tempfile::tempdir().unwrap();
+    let joiner_paths = Paths::under(joiner_home.path());
+    let (_fresh, underway, task) = joining(&joiner_paths, &record.invite.to_text());
+    let applicant = requested(&record).await;
+    window.extend(admission(&admin, &state, roster.heads(), &applicant, &record.invited));
+    // No root of the anchor's to open with: the base goes first.
+    let delivery =
+        Delivery { operations: window, pieces: Vec::new(), snapshot: None, base: Some(base) };
+
+    let started = std::time::Instant::now();
+    assert!(!delivered(&url, &record, &applicant, &delivery).await, "not taken");
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "and said at once: {:?}",
+        started.elapsed()
+    );
+    assert!(Log::at(joiner_paths.roster()).read().unwrap().is_empty(), "nothing was written");
+    tokio::time::timeout(A_STEP, async {
+        while underway.last_refusal().is_none() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("it says why");
+    assert!(
+        underway.last_refusal().is_some_and(|said| said.contains("anchor")),
+        "{:?}",
+        underway.last_refusal()
+    );
+    assert!(!task.is_finished(), "and goes on waiting");
+    task.abort();
+}

@@ -55,8 +55,9 @@ fn a_new_full_member_rests_on_the_state_behind_the_root() {
     let mut new = Syncer::new(Roster::new());
     let (old_id, new_id) = (DeviceId::from_bytes([0xa1; 32]), DeviceId::from_bytes([0xb2; 32]));
     let root = old.roster().snapshot().unwrap().to_bytes();
+    new.want_state_behind(old_id, root.clone());
 
-    // Given the root, it asks for the state.
+    // Given the root it wants, it asks for the state.
     let (asked, _) = deliver(&mut new, old_id, vec![Message::Snapshot(root)]);
     assert!(matches!(asked.as_slice(), [Message::StateRequest(_)]), "{asked:?}");
 
@@ -93,6 +94,7 @@ fn a_state_that_does_not_make_the_root_is_refused() {
     let mut new = Syncer::new(Roster::new());
     let (old_id, new_id) = (DeviceId::from_bytes([0xa1; 32]), DeviceId::from_bytes([0xb2; 32]));
     let root = old.roster().snapshot().unwrap().to_bytes();
+    new.want_state_behind(old_id, root.clone());
     let (asked, _) = deliver(&mut new, old_id, vec![Message::Snapshot(root)]);
     let (answer, _) = deliver(&mut old, new_id, asked);
 
@@ -112,4 +114,26 @@ fn a_state_that_does_not_make_the_root_is_refused() {
     assert!(receptions.iter().all(|reception| reception.base.is_none()));
     assert!(receptions.iter().any(|reception| !reception.refusals.is_empty()));
     assert!(new.roster().dag().is_empty(), "nothing is taken");
+}
+
+/// **A root nobody asked for makes nobody ask for a state** (F-25): the
+/// transfer can be checked only once it is all in, so a node holding nothing
+/// asks only behind the root it was told to want, and only of the peer named.
+#[test]
+fn an_unasked_root_does_not_start_a_transfer() {
+    let (_fixture, old) = compacted();
+    let root = old.roster().snapshot().unwrap().to_bytes();
+    let (old_id, other_id) = (DeviceId::from_bytes([0xa1; 32]), DeviceId::from_bytes([0xc3; 32]));
+
+    let mut unasked = Syncer::new(Roster::new());
+    let (asked, _) = deliver(&mut unasked, old_id, vec![Message::Snapshot(root.clone())]);
+    assert!(!asked.iter().any(|reply| matches!(reply, Message::StateRequest(_))), "{asked:?}");
+
+    let mut elsewhere = Syncer::new(Roster::new());
+    elsewhere.want_state_behind(other_id, root.clone());
+    let (asked, _) = deliver(&mut elsewhere, old_id, vec![Message::Snapshot(root)]);
+    assert!(
+        !asked.iter().any(|reply| matches!(reply, Message::StateRequest(_))),
+        "nor of a peer other than the one named: {asked:?}"
+    );
 }

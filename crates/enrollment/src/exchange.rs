@@ -163,6 +163,9 @@ pub const ENVELOPE_SCHEMA: &[&str] = &["body", "kind"];
 /// Field names of the admitting side's delivery.
 pub const ADMISSION_SCHEMA: &[&str] = &["kind", "roster", "snapshot"];
 
+/// Field names of the root the invite's anchor signed, sent first.
+pub const ANCHOR_SCHEMA: &[&str] = &["kind", "root"];
+
 /// Field names of a part of the base state, in canonical order.
 pub const BASE_SCHEMA: &[&str] = &["kind", "root", "pieces"];
 
@@ -312,6 +315,23 @@ pub enum Message {
     /// it. It only tells the joining device that waiting on is the next thing.
     Received,
 
+    /// Admitting side to joiner, before anything else it delivers: the root the
+    /// invite's anchor signed over a state admitting the joiner (F-25).
+    ///
+    /// **First, so that nothing is taken before something is proved.** A
+    /// joining device has no roster to recognise anybody by, and answers
+    /// whoever reaches its rendezvous: the relay's operator, anyone who read
+    /// the invite. The parts of a base and of batches can only be checked once
+    /// they are all in, so taken first they cost a joiner memory for every
+    /// stranger who dials it. A root the anchor signed, checked against the
+    /// key the invite names, can be checked alone, and before the admission no
+    /// such root exists. The same root ends the delivery in
+    /// [`Self::Admission`], where it is held against the state it arrives at.
+    Anchor {
+        /// The signed root, as the anchor signed it.
+        root: Vec<u8>,
+    },
+
     /// Admitting side to joiner, before the admission: part of the state the
     /// admitting side's roster rests on, with the root that commits to it.
     ///
@@ -382,6 +402,7 @@ impl Message {
             Self::IntroduceAdmin(_) => "introduce-admin",
             Self::Refused(_) => "refused",
             Self::Received => "received",
+            Self::Anchor { .. } => "anchor",
             Self::Base { .. } => "base",
             Self::Batch { .. } => "batch",
             Self::Admission { .. } => "admit",
@@ -421,6 +442,13 @@ impl Message {
                 let mut writer = Writer::new();
                 writer.map(1);
                 writer.key("kind").str("received");
+                writer.finish()
+            }
+            Self::Anchor { root } => {
+                let mut writer = Writer::new();
+                writer.map(2);
+                writer.key("kind").str("anchor");
+                writer.key("root").bytes(root);
                 writer.finish()
             }
             Self::Base { root, pieces } => {
@@ -585,6 +613,17 @@ impl Message {
                 map.finish()?;
                 reader.finish()?;
                 Ok(Self::Received)
+            }
+            "anchor" => {
+                let mut map = reader.map(ANCHOR_SCHEMA)?;
+                if map.key("kind")?.str(16, "message kind")? != "anchor" {
+                    return Err(Error::Malformed("the body names a different message"));
+                }
+                let root =
+                    map.key("root")?.bytes(roster::limits::MAX_SNAPSHOT_SIZE, "root")?.to_vec();
+                map.finish()?;
+                reader.finish()?;
+                Ok(Self::Anchor { root })
             }
             "base" => {
                 let mut map = reader.map(BASE_SCHEMA)?;
@@ -766,6 +805,7 @@ mod tests {
     fn messages() -> Vec<Message> {
         vec![
             introduce(),
+            Message::Anchor { root: vec![7, 7, 7] },
             Message::Base { root: vec![1], pieces: vec![vec![2, 3]] },
             Message::Batch { pieces: vec![vec![2, 3], Vec::new()] },
             Message::Admission { operations: vec![vec![1, 2, 3], vec![4, 5]], snapshot: None },
@@ -889,6 +929,7 @@ mod tests {
     fn the_schemas_are_in_canonical_key_order() {
         for schema in [
             ENVELOPE_SCHEMA,
+            ANCHOR_SCHEMA,
             INTRODUCE_SCHEMA,
             RECEIVED_SCHEMA,
             ADMISSION_SCHEMA,

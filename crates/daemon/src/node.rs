@@ -1136,8 +1136,13 @@ impl Node {
             return None;
         }
         self.becoming_full.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut syncer = self.syncer.lock().await;
+        // The root this member verified, asked of its contact: nothing else a
+        // peer sends makes the syncer ask for a state (F-25).
+        syncer.want_state_behind(contact, shown.root.clone());
         let root = roster_sync::message::Message::Snapshot(shown.root).encode();
-        let reception = self.syncer.lock().await.receive(contact, &root);
+        let reception = syncer.receive(contact, &root);
+        drop(syncer);
         let request = reception
             .replies
             .into_iter()

@@ -136,6 +136,9 @@ pub struct Syncer {
     quota: Quota,
     /// A state being received, when this node asked for one.
     assembling: Option<Assembly>,
+    /// The root this node was told to ask the state behind, and of whom
+    /// ([`Self::want_state_behind`]): nothing else makes it ask (F-25).
+    wanted_state: Option<(DeviceId, Vec<u8>)>,
 }
 
 /// A state this node asked a peer for, as its pieces arrive.
@@ -153,7 +156,20 @@ impl Syncer {
     /// Wraps a roster.
     #[must_use]
     pub fn new(roster: Roster) -> Self {
-        Self { roster, quota: Quota::new(), assembling: None }
+        Self { roster, quota: Quota::new(), assembling: None, wanted_state: None }
+    }
+
+    /// Asks for the state behind `snapshot`, of `peer`, when that root
+    /// arrives from it while this roster holds nothing.
+    ///
+    /// **Only a root the caller already believes, and only of the peer it
+    /// names.** The transfer can be checked only once it is all in, so a node
+    /// that asked whoever sent it a root it could not check would hold, for any
+    /// member that cared to send one, every piece up to the largest state a
+    /// network may hold. A light member becoming full holds a root it verified,
+    /// and its contact: those, and nothing a peer offers unasked.
+    pub fn want_state_behind(&mut self, peer: DeviceId, snapshot: Vec<u8>) {
+        self.wanted_state = Some((peer, snapshot));
     }
 
     /// The roster, for callers that need to read derived state.
@@ -644,12 +660,17 @@ impl Syncer {
             ) {
                 reception.forward = Some(Message::Snapshot(bytes.to_vec()));
             }
-            // A full member holding nothing, given a root it cannot check, asks
-            // for the state behind it: the operations beneath it are gone from
-            // every peer that compacted, so this is the only way in.
+            // A full member holding nothing, given the root it was told to
+            // want by the peer it was told to ask, asks for the state behind
+            // it: the operations beneath it are gone from every peer that
+            // compacted, so this is the only way in.
             if matches!(admission, roster::roster::SnapshotAdmission::AdoptedUnverified { .. })
                 && self.roster.dag().is_empty()
                 && self.assembling.is_none()
+                && self
+                    .wanted_state
+                    .as_ref()
+                    .is_some_and(|(wanted, root)| *wanted == peer && root.as_slice() == bytes)
                 && let (Some(held), Some(network)) =
                     (self.roster.snapshot(), self.roster.snapshot().map(|held| held.body().network))
             {
