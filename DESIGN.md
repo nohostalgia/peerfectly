@@ -76,9 +76,10 @@ Hello or a passphrase.
 Consequences:
 - **The roster supports more than one algorithm from day one.** Phone secure elements impose P-256,
   while device and transport keys are Ed25519.
-- **Recovery cannot rely on exporting the key.** It has to come from more than one independent
-  admin, or from a recovery mechanism that authorises a reserve key in advance. Neither exists yet:
-  see §10.2.
+- **Recovery cannot rely on exporting the key.** It comes from the **founder**: twelve words shown
+  once at founding, kept offline by the person, and the only authority over admins. They admit,
+  demote, revoke and replace admins (and a revoked admin's acts from a chosen point), and replace
+  themselves. A lost admin device is repaired with them, not a lost network.
 
 ### 2.5 Naming and addressing
 
@@ -487,13 +488,18 @@ These are documented publicly rather than left for a researcher to find.
 | Limit | Mitigation |
 |---|---|
 | **Equivocation:** a compromised admin can show different branches to different nodes | **Detection.** Every node tracks the last head seen from each author and compares at every meeting. Incompatible heads from one author raise a strong alarm. It doesn't prevent it, it makes it visible |
-| **The eclipse of a single device:** a device that nobody reaches, or that someone keeps from every update, trusts a revoked peer until it hears of the revocation | Connected members hear a revocation within seconds, through roots and gossip, and a light member applies the revocations of every root it sees, sibling or not. No fuse by default: an island keeps working, and its own admin can still revoke there. A network may set a freshness window when it is founded; past it, a node carries no traffic to or from non-admins, and keeps syncing to catch up |
+| **The eclipse of a single device:** a device that nobody reaches, or that someone keeps from every update, trusts a revoked peer until it hears of the revocation | Connected members hear a revocation within seconds, through roots and gossip, and a light member applies the revocations of every root it sees, sibling or not. Founding asks for a freshness window: 14 days for home and travel, 1 day for always-on servers. Past it, a node carries no traffic to or from non-admins, and keeps syncing to catch up. No window at all is a choice written out, and `status` then says a revocation does not bind on a device cut off |
 | **Relay abuse:** the relay serves whoever registers, since it cannot know who is a member, and anybody can spend its bandwidth | Limits per key. Accepted. Should abuse become real, a network-PSK admission policy can be asked of convesso; an allowlist cannot work, since the relay cannot know an invite's rendezvous key |
 | **Someone holding a disk, on a machine without a TPM**, can read the transport key and the software machine key, and forge a checkpoint for what they plant | Disk encryption. With a TPM, the keys open only on that TPM and a checkpoint cannot be forged off it |
 | **A genuine older copy of a network's folder** can be put back, moving that network back to an earlier state of its own | Never to another network. Peers bring it forward at the next sync; only an isolated device stays behind, as in the revocation window |
 | **A cleared TPM or replaced hardware** loses every network on the machine | Said, never papered over with a fresh key: each network is joined again, under fresh keys. A network's only admin loses its network, as it would with its signing key |
 | **Someone running as the daemon** (SYSTEM, root) can use every key the daemon can | none: no design stops the code that holds the keys |
-| **Any admin can expel the others** | open: whether the founder should be irremovable |
+| **The founder's twelve words are a key with no counterweight:** whoever holds them governs every admin, from any full device, and can replace the founder key itself | Kept offline, shown once, asked back before founding ends. Stolen words used first are a network lost: it is founded again. Splitting the words (k of n) and a delay on replacing the founder are considered, not built |
+| **An admin moves the network's relay** to one of its own, which sees who talks to whom | Only the founder moves it at once; an admin's move keeps everyone on the old relay for a transition, held on each device for at least one window from when it sees the move, whatever the signer dated it. Every device says who moved it and when |
+| **A network of somebody else's claims private space or a DNS domain this machine reaches another way** | The machine's own routes into private space, and the domains it sends elsewhere, win whichever came first: the network's peers there are reached by IPv6 and name only, and its names are not answered here. Joining says the block and suffix |
+| **A sole admin's own attestation keeps it fresh** | Declared: the founder is offline and attests nothing, so counting it as a second revoker would make every single-admin network with a window go stale on its own admin |
+| **The transport key is also the Noise static key** (its X25519 form) | A constraint, kept: the transport key signs only digests derived under a peerfectly context, never bytes another party chose |
+| **No post-quantum protection of traffic**: sessions recorded now are readable by a future quantum computer | Not yet: the Noise PSK slot is where a key agreed out of band would go (as Rosenpass does for WireGuard), and that is convesso's to add. The roster's signatures are agile in their algorithm already |
 | **An invite is a bearer token:** whoever holds it can send a request in its name | Single use, an expiry (a day by default), and the admin's review before signing, which shows each request's key fingerprint and arrival time. In person, compare the fingerprint the joining device shows. A theft shows mostly as a join that never ends (§3.4) |
 | **A person doesn't compare the fingerprint** | nothing more: the invite is the anchor of trust, and the fingerprint is the check for those who can make it. A short code was removed because remotely it was a second bearer secret and it could be ground (§3.4) |
 | **No access list per peer:** every member reaches every exposed service | known, not yet built. Nothing is open until the person opens it: `expose` opens a port to **one** network, through its interface only. What is exposed to a network is reachable by all its members. On Windows, `expose` *opens*, it does not close: a program Windows' own prompt allowed stays reachable from the LAN regardless |
@@ -552,8 +558,7 @@ sells itself on not depending on anyone.
 - A desktop app beyond the daemon and its command line.
 - iOS.
 - Public bindings, public DNS, ACME, an SNI proxy.
-- **A second administrator and delegation, and a recovery phrase.** With one admin, **a lost admin
-  device is a lost network.** Tell anyone trying it.
+- **Splitting the founder's words** (k of n) and threshold signatures for the founder.
 - Subnets, exit nodes, access lists.
 
 ### 10.4 The measurement that gates the architecture
