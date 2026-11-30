@@ -485,6 +485,88 @@ pub(crate) fn rendered_sid(sid: PSID) -> Result<String, Refusal> {
     Ok(text)
 }
 
+/// Runs `act` on this thread wearing this process's own account at **low
+/// integrity**, as a sandboxed process of the same person would be, and takes
+/// it off again before returning.
+///
+/// For the tests that the control channel keeps such a process out. Not for
+/// anything else: it lowers, and nothing here raises.
+///
+/// # Panics
+///
+/// When the token cannot be duplicated, lowered or worn.
+#[cfg(test)]
+pub(crate) fn at_low_integrity<T>(act: impl FnOnce() -> T) -> T {
+    use windows_sys::Win32::Security::{
+        DuplicateTokenEx, SID_AND_ATTRIBUTES, SecurityImpersonation, SetTokenInformation,
+        TOKEN_ADJUST_DEFAULT, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_MANDATORY_LABEL,
+        TokenImpersonation, TokenIntegrityLevel, WinLowLabelSid,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetThreadToken};
+
+    let mut own: HANDLE = core::ptr::null_mut();
+    // SAFETY: the pseudo-handle needs no closing; the token is ours from here.
+    let opened = unsafe {
+        OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &raw mut own)
+    };
+    assert_ne!(0, opened, "this process's token: {}", io::Error::last_os_error());
+    let own = Held(own);
+
+    let mut lowered: HANDLE = core::ptr::null_mut();
+    // SAFETY: `own` is open for the call; the duplicate is ours from here.
+    let duplicated = unsafe {
+        DuplicateTokenEx(
+            own.0,
+            TOKEN_IMPERSONATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT,
+            core::ptr::null(),
+            SecurityImpersonation,
+            TokenImpersonation,
+            &raw mut lowered,
+        )
+    };
+    assert_ne!(0, duplicated, "a duplicate to lower: {}", io::Error::last_os_error());
+    let lowered = Held(lowered);
+
+    let mut sid = [0_u8; SID_IS_AT_MOST];
+    let mut length = u32::try_from(sid.len()).unwrap_or(0);
+    // SAFETY: the buffer holds the largest SID there is; the length says so.
+    let made = unsafe {
+        CreateWellKnownSid(
+            WinLowLabelSid,
+            core::ptr::null_mut(),
+            sid.as_mut_ptr().cast(),
+            &raw mut length,
+        )
+    };
+    assert_ne!(0, made, "the low label: {}", io::Error::last_os_error());
+    let label = TOKEN_MANDATORY_LABEL {
+        Label: SID_AND_ATTRIBUTES {
+            Sid: sid.as_mut_ptr().cast(),
+            // `SE_GROUP_INTEGRITY`, from a feature of windows-sys this crate
+            // does not otherwise need.
+            Attributes: 0x20,
+        },
+    };
+    let size = u32::try_from(core::mem::size_of::<TOKEN_MANDATORY_LABEL>()).unwrap_or(0);
+    // SAFETY: the label and the SID it points at outlive the call.
+    let set = unsafe {
+        SetTokenInformation(lowered.0, TokenIntegrityLevel, (&raw const label).cast(), size)
+    };
+    assert_ne!(0, set, "lowered to low: {}", io::Error::last_os_error());
+
+    // SAFETY: a null thread is this one; the token is an impersonation token.
+    let worn = unsafe { SetThreadToken(core::ptr::null(), lowered.0) };
+    assert_ne!(0, worn, "worn: {}", io::Error::last_os_error());
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(act));
+    // SAFETY: undoes the impersonation above, on this thread.
+    let reverted = unsafe { RevertToSelf() };
+    assert_ne!(0, reverted, "taken off again");
+    match outcome {
+        Ok(value) => value,
+        Err(cause) => std::panic::resume_unwind(cause),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::panic, reason = "a test reports failure by panicking")]
 mod tests {
