@@ -5,7 +5,7 @@ you, and please report it privately first.
 
 ## Status
 
-**The code has not been audited by a third party.** It is pre-1.0 (0.6), maintained by one person,
+**The code has not been audited by a third party.** It is pre-1.0 (0.7), maintained by one person,
 and the protocol may still change. Only the latest release is supported: there is no older line to
 patch. The owner's own review of 2026-11 and the fixes that followed are in the history; the
 accepted limits are in `DESIGN.md` §6.2.
