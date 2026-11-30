@@ -69,3 +69,28 @@ async fn a_public_port_is_the_port_answered() {
     let (key, _relay_port, key_port) = serving(&settings(data.path(), Some(9443))).await;
     assert_eq!(asked(key_port).await, format!("{key}@relay.example:9443"));
 }
+
+/// With nothing said the relay is open, as peerfectly's relay is; an allowlist
+/// in the extra configuration is kept as the one policy, not overridden by
+/// openness. Both start: the hardened relay refuses neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_unless_an_allowlist_is_given() {
+    let data = tempfile::tempdir().unwrap();
+    let open = relay_server::start(&settings(data.path(), None)).await.expect("open by default");
+    let key = open.key.clone();
+    drop(open);
+
+    let listed = tempfile::tempdir().unwrap();
+    let mut with_list = settings(listed.path(), None);
+    with_list.extra = Some(format!("[allowlist]\nkeys = [\"{key}\"]\nrefusal_code = 256\n"));
+    if let Err(refused) = relay_server::start(&with_list).await {
+        panic!("an allowlist alone is a policy: {refused}");
+    }
+
+    let both = tempfile::tempdir().unwrap();
+    let mut said_twice = settings(both.path(), None);
+    said_twice.extra =
+        Some(format!("open = true\n[allowlist]\nkeys = [\"{key}\"]\nrefusal_code = 256\n"));
+    let refused = relay_server::start(&said_twice).await.err().unwrap();
+    assert!(refused.contains("exclude each other"), "{refused}");
+}

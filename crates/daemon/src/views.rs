@@ -286,6 +286,19 @@ fn status_of(network: &Network) -> Block {
     }
     block.line("devices", counted(network));
     block.line("infrastructure", infrastructure(network));
+    // **Said, with where the domain goes** (F-26): the names of a network whose
+    // suffix this machine already sends elsewhere are not answered here.
+    // **Said, because it is the promise people assume** (F-27): that revoking a
+    // stolen laptop makes it stop working everywhere.
+    if network.windowless {
+        block.line(
+            "freshness",
+            "no window: a revocation does not bind on a device cut off from the network",
+        );
+    }
+    if let Some(why) = &network.names_withheld {
+        block.line("names", format!("not answered on this device: {why}; addresses still work"));
+    }
     // Where **this** device keeps the key that signs for this network. Never
     // said about a peer: this device cannot see how somebody else holds theirs.
     block.line("signing key", network.custody);
@@ -406,6 +419,18 @@ fn infrastructure(network: &Network) -> String {
             "{line}; moving from {} — everybody stays there until {}, so keep it running until then",
             shown(&leaving.relay),
             crate::drawing::when(leaving.until)
+        ),
+        None => line,
+    };
+    // **Said on every device, until the next move** (F-24): a relay an admin
+    // moved the network to sees who talks to whom, and a move nobody announced
+    // is the clearest sign that something is wrong.
+    let line = match &network.relay_moved {
+        Some(moved) => format!(
+            "{line}; moved there by {} {}",
+            moved.by.as_deref().unwrap_or("the founder"),
+            crate::clock::operation_time(moved.at)
+                .map_or_else(String::new, |at| format!("on {}", crate::drawing::when(at)))
         ),
         None => line,
     };
@@ -549,6 +574,9 @@ mod tests {
             anchors: Vec::new(),
             relay: Some("https://relay.example:443".to_owned()),
             relay_leaving: None,
+            relay_moved: None,
+            names_withheld: None,
+            windowless: false,
             ipv4_block: Some("100.64.0.0/10".to_owned()),
             accused: Vec::new(),
             peers,
@@ -578,6 +606,49 @@ mod tests {
 
         moving.relay_leaving = None;
         assert!(!infrastructure(&moving).contains("old.example"), "nothing, after the end");
+    }
+
+    /// **A network without a window says what that costs** (F-27).
+    #[test]
+    fn a_windowless_network_says_so() {
+        let mut report = two_networks();
+        assert!(!report.to_string().contains("no window"));
+        if let Some(casa) = report.networks.first_mut() {
+            casa.windowless = true;
+        }
+        let drawn = report.to_string();
+        assert!(drawn.contains("a revocation does not bind on a device cut off"), "{drawn}");
+    }
+
+    /// **Names not answered here are said, with why** (F-26).
+    #[test]
+    fn names_withheld_here_are_said() {
+        let mut report = two_networks();
+        if let Some(casa) = report.networks.first_mut() {
+            casa.names_withheld =
+                Some("corp.internal is already sent through the NRPT rule {x}".to_owned());
+        }
+        let drawn = report.to_string();
+        assert!(drawn.contains("not answered on this device: corp.internal"), "{drawn}");
+    }
+
+    /// **Who moved the relay is said**, by name, or as the founder.
+    #[test]
+    fn who_moved_the_relay_is_said() {
+        let mut moved = network("casa", Vec::new());
+        moved.relay = Some("https://new.example:443".to_owned());
+        moved.relay_moved = Some(crate::control::RelayMoved {
+            relay: "https://new.example:443".to_owned(),
+            by: Some("pc (185e)".to_owned()),
+            at: 1_758_300_000_000,
+        });
+        let drawn = infrastructure(&moved);
+        assert!(drawn.contains("moved there by pc (185e) on "), "{drawn}");
+
+        if let Some(moved) = moved.relay_moved.as_mut() {
+            moved.by = None;
+        }
+        assert!(infrastructure(&moved).contains("moved there by the founder"));
     }
 
     /// **A name two devices answer to is said in `status`, with both and the

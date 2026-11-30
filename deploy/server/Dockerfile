@@ -5,13 +5,16 @@
 #
 # Nothing in the image is specific to one host: the relay's identity and
 # certificate are made on first start, in the volume at /data.
+#
+# Base images are pinned by digest, the tag beside it for reading (F-35): a tag
+# can be moved under a build, a digest cannot. Bumped on purpose, both together.
 
-FROM rust:1.95-bookworm AS builder
+FROM rust:1.95-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1 AS builder
 WORKDIR /src
 COPY . .
 RUN cargo build --release --locked -p relay-server --bin peerfectly-relay
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 # The user it runs as, in a group of the same number. No shell to log into, no
 # home: the volume is its only writable place.
 RUN groupadd --system --gid 10001 peerfectly \

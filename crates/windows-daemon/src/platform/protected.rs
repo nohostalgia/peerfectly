@@ -204,22 +204,31 @@ impl Drop for Owned {
     }
 }
 
-/// Creates `path` carrying the access control, if it is not there already.
+/// Creates `path` carrying the access control, or verifies the one already there.
 ///
 /// **Created carrying it, never created and then tightened.** However brief, a
 /// directory that exists unprotected is a directory somebody can be waiting for.
 ///
-/// Does nothing when the directory already exists: changing the access control of
-/// something already holding material is a different act, and doing it quietly
-/// here would mean a downgrade elsewhere could be undone without anybody seeing.
-/// [`describe`] is how a caller checks what is there.
+/// **One already there is verified, never trusted and never repaired**
+/// ([`verify_protected`]). `%ProgramData%` lets any account create a directory
+/// in it and own it, so a directory found at this path may be somebody else's,
+/// made before the product was installed, with an access control of their
+/// choosing and files of their choosing inside. Taking it over quietly would
+/// launder that tree into one the service trusts; using it as found would hand
+/// the service's state to its maker. So it is refused, and the person is told
+/// how to remove it.
 ///
 /// # Errors
 ///
-/// When the descriptor will not parse, or the directory cannot be created.
+/// When the descriptor will not parse, the directory cannot be created, or the
+/// one already there is not what this would have made.
 pub fn create_protected(path: &Path) -> Result<(), Refusal> {
-    if path.exists() {
-        return Ok(());
+    match std::fs::symlink_metadata(path) {
+        // Asked of the path itself, not of what a link there points at: a
+        // junction is exactly what must not be followed here.
+        Ok(_) => return verify_protected(path),
+        Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => {}
+        Err(cause) => return Err(format!("{} could not be looked at: {cause}", path.display())),
     }
     if let Some(parent) = path.parent()
         && !parent.exists()
@@ -262,6 +271,146 @@ pub fn create_protected(path: &Path) -> Result<(), Refusal> {
         ));
     }
     Ok(())
+}
+
+/// The SID of `NT AUTHORITY\SYSTEM`.
+const SYSTEM: &str = "S-1-5-18";
+
+/// The SID of `BUILTIN\Administrators`.
+const ADMINISTRATORS: &str = "S-1-5-32-544";
+
+/// Verifies that the directory at `path` is one [`create_protected`] would
+/// have made: a real directory, not a link to one; owned by the system, by
+/// administrators, or by the account this process runs as; and carrying
+/// exactly [`ONLY_THE_SYSTEM_AND_ADMINISTRATORS`].
+///
+/// **The owner is what an attacker cannot forge.** Whoever owns a directory may
+/// always rewrite its access control, so a directory made by another account
+/// with this very DACL is still that account's. An account that is not an
+/// administrator cannot give a directory to the system or to administrators.
+///
+/// **This process's own account is accepted** for the daemon run in the
+/// foreground by a person, and for the tests, which run as one. The service
+/// runs as the system, so for the service that is the system again and widens
+/// nothing; a directory a person made is still refused by the service.
+///
+/// # Errors
+///
+/// A sentence naming the path, what was found, and the remedy.
+pub fn verify_protected(path: &Path) -> Result<(), Refusal> {
+    let remedy = "Nothing under it is used until it is. An administrator should delete it and \
+                  reinstall peerfectly or, only if it is known to hold this machine's own \
+                  networks, give it back to the system as the windows-daemon README says \
+                  (\"When the service refuses its data directory\")";
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|cause| format!("{} could not be looked at: {cause}", path.display()))?;
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(format!(
+                "{} is a junction or a link to somewhere else, which peerfectly did not make \
+                 and will not follow. {remedy}.",
+                path.display()
+            ));
+        }
+    }
+    if !metadata.is_dir() {
+        return Err(format!("{} is not a directory. {remedy}.", path.display()));
+    }
+
+    let owner = owner_of(path)?;
+    let this = super::who::who_runs(std::process::id())?;
+    if owner != SYSTEM && owner != ADMINISTRATORS && owner != this {
+        return Err(format!(
+            "{} belongs to the account {owner}, not to the system or administrators: another \
+             account made it, and may have put anything in it. {remedy}.",
+            path.display()
+        ));
+    }
+
+    let carried = describe(path)?;
+    judge_access(&carried).map_err(|wrong| {
+        format!(
+            "{} carries an access control peerfectly did not give it ({wrong}): {carried}. \
+             {remedy}.",
+            path.display()
+        )
+    })
+}
+
+/// Whether `carried`, a DACL as SDDL, is [`ONLY_THE_SYSTEM_AND_ADMINISTRATORS`]
+/// as Windows renders it back: protected, and one entry allowing full control
+/// to each of the system and administrators, inherited onward, and nothing else.
+///
+/// Pure, so the rule is exercised on descriptors no test could make without
+/// being an administrator.
+fn judge_access(carried: &str) -> Result<(), &'static str> {
+    // As read back, the rendering may end in the terminator it was written with.
+    let carried = carried.trim_end_matches('\0');
+    let Some(rest) = carried.strip_prefix("D:") else { return Err("no DACL") };
+    let (flags, entries) = rest.split_at(rest.find('(').unwrap_or(rest.len()));
+    if !flags.contains('P') {
+        return Err("it inherits from its parent");
+    }
+    let mut seen = Vec::new();
+    for entry in entries.split_terminator(')') {
+        let Some(entry) = entry.strip_prefix('(') else { return Err("an entry did not read") };
+        let fields: Vec<&str> = entry.split(';').collect();
+        let [kind, inherit, rights, "", "", who] = fields.as_slice() else {
+            return Err("an entry not of the kind peerfectly gives");
+        };
+        if *kind != "A" {
+            return Err("an entry that is not an allowance");
+        }
+        if *inherit != "OICI" {
+            return Err("an entry not inherited by what is inside");
+        }
+        if *rights != "FA" && *rights != "GA" {
+            return Err("an entry granting less or other than full control");
+        }
+        if *who != "SY" && *who != "BA" {
+            return Err("an entry for an account other than the system and administrators");
+        }
+        if seen.contains(who) {
+            return Err("an account named twice");
+        }
+        seen.push(*who);
+    }
+    if seen.len() != 2 {
+        return Err("not both the system and administrators");
+    }
+    Ok(())
+}
+
+/// The owner of `path`, as a SID.
+fn owner_of(path: &Path) -> Result<String, Refusal> {
+    use windows_sys::Win32::Security::{OWNER_SECURITY_INFORMATION, PSID};
+
+    let wide_path = Wide::new(&path.display().to_string());
+    let mut owner: PSID = core::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = core::ptr::null_mut();
+    // SAFETY: the path outlives the call; the owner points into the descriptor,
+    // which is ours to free from here and outlives its use below.
+    let read = unsafe {
+        GetNamedSecurityInfoW(
+            wide_path.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &raw mut owner,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            &raw mut descriptor,
+        )
+    };
+    let held = Owned(descriptor);
+    if read != 0 || owner.is_null() {
+        return Err(format!("{} would not say who owns it: {read}", path.display()));
+    }
+    let rendered = super::who::rendered_sid(owner);
+    drop(held);
+    rendered
 }
 
 /// What to ask for about the control channel: who may use it, and how far up it
@@ -462,6 +611,85 @@ mod tests {
 
         create_protected(&path).expect("is content that it exists");
         assert_eq!(first, describe(&path).expect("reads"), "nothing was rewritten");
+    }
+
+    /// **A directory already there is judged, and only this module's own passes.**
+    #[test]
+    fn only_the_access_control_this_gives_is_accepted() {
+        assert_eq!(Ok(()), judge_access("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"));
+        assert_eq!(Ok(()), judge_access("D:PAI(A;OICI;GA;;;BA)(A;OICI;GA;;;SY)"), "either order");
+
+        for (wrong, carried) in [
+            ("inherits", "D:AI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
+            ("a third", "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;S-1-5-21-1-2-3-1001)"),
+            ("users", "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)"),
+            ("a denial", "D:P(D;OICI;FA;;;WD)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
+            ("one missing", "D:P(A;OICI;FA;;;SY)"),
+            ("twice", "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;SY)"),
+            ("less", "D:P(A;OICI;0x1200a9;;;SY)(A;OICI;FA;;;BA)"),
+            ("not onward", "D:P(A;;FA;;;SY)(A;OICI;FA;;;BA)"),
+            ("an object entry", "D:P(OA;OICI;FA;;abc;;SY)(A;OICI;FA;;;BA)"),
+            ("no DACL", "O:SY"),
+        ] {
+            assert!(judge_access(carried).is_err(), "{wrong} must be refused: {carried}");
+        }
+    }
+
+    /// **A directory made the ordinary way is refused**: it inherits whatever
+    /// its parent grants, which in `%ProgramData%` lets every account in.
+    #[test]
+    fn a_directory_made_otherwise_is_refused_and_left_alone() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("peerfectly-state");
+        std::fs::create_dir(&path).unwrap();
+        let before = describe(&path).unwrap();
+
+        let refused = create_protected(&path).expect_err("not one this made");
+        assert!(refused.contains("access control peerfectly did not give it"), "{refused}");
+        assert!(refused.contains("delete it and reinstall"), "the remedy is said: {refused}");
+        assert!(refused.contains("give it back to the system"), "and the other: {refused}");
+        assert_eq!(before, describe(&path).unwrap(), "and it was not repaired");
+    }
+
+    /// **A junction is not followed**, whatever it points at: a directory this
+    /// module made included.
+    #[test]
+    fn a_junction_is_refused_even_to_a_protected_directory() {
+        let scratch = tempfile::tempdir().unwrap();
+        let target = scratch.path().join("elsewhere");
+        create_protected(&target).unwrap();
+        let link = scratch.path().join("peerfectly-state");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+
+        let refused = create_protected(&link).expect_err("a junction");
+        assert!(refused.contains("junction or a link"), "{refused}");
+    }
+
+    /// **The installer makes the directory with this very access control**, and
+    /// with no owner of its own choosing, which would hand a directory somebody
+    /// else made first to the system.
+    #[test]
+    fn the_installer_makes_it_as_the_service_would() {
+        let package = include_str!("../../../../deploy/windows/peerfectly.wxs");
+        let sddl = format!("<PermissionEx Sddl=\"{ONLY_THE_SYSTEM_AND_ADMINISTRATORS}\" />");
+        assert!(package.contains(&sddl), "the MSI carries {ONLY_THE_SYSTEM_AND_ADMINISTRATORS}");
+        assert!(!package.contains("Sddl=\"O:"), "and sets no owner");
+        assert!(package.contains("<Directory Id=\"STATEFOLDER\" Name=\"peerfectly\" />"));
+    }
+
+    /// **A directory another account owns is refused**, read from a directory
+    /// every machine has and nobody running this owns.
+    #[test]
+    fn a_directory_another_account_owns_is_refused() {
+        let windows = std::env::var_os("SystemRoot").unwrap();
+        let refused = verify_protected(Path::new(&windows)).expect_err("not ours");
+        assert!(refused.contains("belongs to the account"), "{refused}");
     }
 
     /// **It is created carrying the protection, never created and then tightened.**

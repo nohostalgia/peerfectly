@@ -3,3 +3,10 @@
 # A server operator's own settings, beside the compose file (deploy/server/README.md).
 /deploy/server/.env
 /deploy/server/*.local.*
+
+# cargo-fuzz: its build, crashes, minimised inputs, coverage and corpus stay
+# local; a corpus worth keeping is committed on purpose, not by default.
+/fuzz/target
+/fuzz/artifacts/
+/fuzz/coverage/
+/fuzz/corpus/

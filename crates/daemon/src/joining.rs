@@ -476,21 +476,34 @@ async fn one_exchange(mut channel: Channel, asking: &Asking<'_>) -> Result<Excha
     };
     send(&mut channel, &request, deadline).await?;
 
-    // The request received, and nothing more; or the state the admitting
-    // side's roster rests on, where it was compacted, and the pieces of its
-    // batches, in as many parts as they take; then the admission.
+    // The request received, and nothing more; or the root the invite's anchor
+    // signed, checked before anything else is taken (F-25), then the state the
+    // admitting side's roster rests on, where it was compacted, and the pieces
+    // of its batches, in as many parts as they take; then the admission.
+    let first = match receive(&mut channel, deadline).await? {
+        Message::Received => return Ok(Exchanged::Received),
+        Message::Refused(mismatch) => return Ok(Exchanged::Refused(mismatch)),
+        Message::Anchor { root } => anchored_by(&root, invite),
+        _ => Err("the other machine began a delivery without the root the invite's anchor \
+                  signed. Nothing was taken."
+            .to_owned()),
+    };
+    let anchored = match first {
+        Ok(anchored) => anchored,
+        // Said, as any refused delivery is, so the other side stops at once
+        // rather than at its deadline; nothing more of what it sends is read.
+        Err(refusal) => {
+            let _ = send(&mut channel, &Message::Outcome { taken: false }, deadline).await;
+            let _gone = receive(&mut channel, ANSWER_LINGER).await;
+            return Err(refusal);
+        }
+    };
     let mut assembling: Option<(Vec<u8>, roster::transfer::StateAssembler)> = None;
     let mut parts = 0_usize;
     let mut pieces: Vec<Vec<u8>> = Vec::new();
     let mut batch_parts = 0_usize;
     let (operations, snapshot) = loop {
         match receive(&mut channel, deadline).await? {
-            Message::Received if parts == 0 && batch_parts == 0 => {
-                return Ok(Exchanged::Received);
-            }
-            Message::Refused(mismatch) if parts == 0 && batch_parts == 0 => {
-                return Ok(Exchanged::Refused(mismatch));
-            }
             Message::Batch { pieces: part } => {
                 batch_parts = batch_parts.saturating_add(1);
                 if batch_parts > MOST_BATCH_PARTS {
@@ -528,7 +541,16 @@ async fn one_exchange(mut channel: Channel, asking: &Asking<'_>) -> Result<Excha
                     assembler.add(piece).map_err(|cause| cause.to_string())?;
                 }
             }
-            Message::Admission { operations, snapshot } => break (operations, snapshot),
+            // The same root the delivery began with: the one that was checked.
+            Message::Admission { operations, snapshot } => match snapshot {
+                Some(snapshot) if snapshot == anchored => break (operations, Some(snapshot)),
+                _ => {
+                    let _ = send(&mut channel, &Message::Outcome { taken: false }, deadline).await;
+                    return Err("the other machine ended its delivery with a root other than the \
+                                one it began with. Nothing was written."
+                        .to_owned());
+                }
+            },
             _ => return Err("the other machine said something out of turn".to_owned()),
         }
     };
@@ -581,6 +603,29 @@ async fn one_exchange(mut channel: Channel, asking: &Asking<'_>) -> Result<Excha
         adopted: adopted?,
         base: base?,
     })))
+}
+
+/// The root a delivery begins with, once it is the invite's anchor's: its
+/// author is the anchor, its network the invite's, and its signature verifies
+/// against the key its signer carries under that id.
+///
+/// Checkable alone, which is the point: nothing that can be believed only once
+/// it is all in is taken before this (`enrollment` FORMAT.md §3b). Whether the
+/// state it commits to is the one delivered, and admits this device, is
+/// [`adopt::adopt_anchored`]'s, at the end.
+fn anchored_by(root: &[u8], invite: &enrollment::Invite) -> Result<Vec<u8>, Refusal> {
+    let refused = || {
+        "the other machine began a delivery with a root the invite's anchor did not sign. \
+         Nothing was taken."
+            .to_owned()
+    };
+    let raw = roster::snapshot::RawSnapshot::decode(root).map_err(|_| refused())?;
+    if raw.body().author != invite.anchor || raw.body().network != invite.network {
+        return Err(refused());
+    }
+    let key = raw.body().named_key().map_err(|_| refused())?;
+    raw.verify(&key).map_err(|_| refused())?;
+    Ok(root.to_vec())
 }
 
 /// How long an exchange is held open after its last answer.

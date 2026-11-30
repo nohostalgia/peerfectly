@@ -34,6 +34,8 @@ pub mod resolved;
 pub mod who;
 
 #[cfg(target_os = "linux")]
+pub mod changes;
+#[cfg(target_os = "linux")]
 pub mod log;
 #[cfg(target_os = "linux")]
 pub mod machine;

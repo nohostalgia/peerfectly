@@ -189,6 +189,43 @@ pub fn remove(route: &Route) -> Result<()> {
 ///
 /// When the table cannot be read.
 pub fn present() -> Result<Vec<Route>> {
+    Ok(rows()?.iter().filter_map(route_from).collect())
+}
+
+/// Every IPv4 route in the table, whoever wrote it, as the interface it leaves
+/// through, its destination and its prefix length (F-26).
+///
+/// What the conflict rule reads to leave holes where this machine already
+/// reaches private space another way. Every width: a company VPN's
+/// `10.0.0.0/8` is wider than any network's block and is exactly what matters.
+/// Which of them make a hole is `daemon::conflicts`'s to decide.
+///
+/// # Errors
+///
+/// When the table cannot be read.
+pub fn ipv4_destinations() -> Result<Vec<(u32, Ipv4Addr, u8)>> {
+    Ok(rows()?
+        .iter()
+        .filter_map(|row| {
+            // SAFETY: reading `si_family` from the union is how the API says
+            // which arm is populated; every arm begins with it.
+            let family = unsafe { row.DestinationPrefix.Prefix.si_family };
+            (family == AF_INET).then(|| {
+                // SAFETY: `si_family` said IPv4, so the `Ipv4` arm is populated.
+                let raw = unsafe { row.DestinationPrefix.Prefix.Ipv4.sin_addr.S_un.S_addr };
+                (
+                    row.InterfaceIndex,
+                    Ipv4Addr::from(raw.to_ne_bytes()),
+                    row.DestinationPrefix.PrefixLength.min(32),
+                )
+            })
+        })
+        .collect())
+}
+
+/// The routing table's rows, both families, copied out of the table Windows
+/// allocated, which is freed before returning.
+fn rows() -> Result<Vec<MIB_IPFORWARD_ROW2>> {
     let mut table: *mut MIB_IPFORWARD_TABLE2 = ptr::null_mut();
     // SAFETY: `table` is a valid pointer to a pointer, which the call fills in
     // on success and leaves alone otherwise.
@@ -207,15 +244,13 @@ pub fn present() -> Result<Vec<Route>> {
 
     let mut found = Vec::new();
     // SAFETY: the call succeeded and returned a non-null table, so `NumEntries`
-    // rows follow `Table` contiguously. Both reads stay inside that run.
+    // rows follow `Table` contiguously. Both reads stay inside that run, and a
+    // row is plain data, copied before the table is freed.
     unsafe {
         let count = (*table).NumEntries;
         let first = (&raw const (*table).Table).cast::<MIB_IPFORWARD_ROW2>();
         for index in 0..count {
-            let row = &*first.offset(isize::try_from(index).unwrap_or(0));
-            if let Some(route) = route_from(row) {
-                found.push(route);
-            }
+            found.push(*first.offset(isize::try_from(index).unwrap_or(0)));
         }
         FreeMibTable(table.cast());
     }

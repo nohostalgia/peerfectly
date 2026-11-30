@@ -85,7 +85,7 @@ Each setting is an environment variable on the service, and each has a default:
 | Variable | Default | What |
 |---|---|---|
 | `PEERFECTLY_PUBLIC_PORT` | the relay's own port | the port devices reach the relay on, when the host publishes it on another number |
-| `PEERFECTLY_RELAY_CONFIG` | none | a file of the relay's own TOML, `[limits]` or `[allowlist]`, added to its configuration |
+| `PEERFECTLY_RELAY_CONFIG` | none | a file of the relay's own TOML, `[limits]` or `[allowlist]`, added to its configuration. The relay is open, admitting every key, unless this gives an `[allowlist]`; one that gives both `open = true` and an `[allowlist]` is refused |
 | `PEERFECTLY_DATA` | `/data` | where the identity and the certificate are kept |
 | `PEERFECTLY_RELAY_LISTEN` | `0.0.0.0:8443` | where the relay listens, UDP and TCP |
 | `PEERFECTLY_KEY_LISTEN` | `0.0.0.0:8444` | where the key is served |

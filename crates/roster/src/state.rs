@@ -904,13 +904,50 @@ pub fn unauthorized_act(
         | OperationBody::Demote { device }
         | OperationBody::Rename { device, .. }
         | OperationBody::SetDevice { device, .. } => state.is_admin(device),
-        // A batch admits members only; the parameters' founder leaf is guarded
-        // where it is applied.
-        OperationBody::CreateNetwork { .. }
-        | OperationBody::AdmitBatch(_)
-        | OperationBody::SetNetwork(_) => false,
+        // How the network is reached is guarded below; the parameters' founder
+        // leaf is guarded where it is applied.
+        OperationBody::SetNetwork(params) => moves_without_transition(&state.params, params),
+        // A batch admits members only.
+        OperationBody::CreateNetwork { .. } | OperationBody::AdmitBatch(_) => false,
     };
     governs_an_admin.then_some(Invalidity::UnauthorizedAuthor)
+}
+
+/// Whether `wanted`, signed by an admin who is not the founder, changes how the
+/// network is reached in a way only the founder may: at once.
+///
+/// **The relay decides how the founder reaches the network**, so a move with no
+/// transition is the founder's, as everything that governs admins is. An admin
+/// moving the network at once to a relay of its own could drop every session
+/// with the founder's transport key there, and the founder's revocation of that
+/// admin would then reach only the devices on the founder's own LAN. With a
+/// transition everyone stays on the relay being left until its end, which is
+/// where the founder still reaches them (`session-lifecycle` keeps that end at
+/// least one window away on each device, whatever the signer dated it).
+///
+/// So an admin may:
+/// - give a network with no relay its first one;
+/// - move the relay, naming the relay it replaces as the one being left;
+/// - change anything else, leaving the relay and the relay being left as they
+///   are.
+///
+/// It may not remove the relay, move it with nothing being left or with another
+/// relay named as being left, or change the relay being left on its own: the
+/// leaves are merged one by one, so a second operation that only cleared the
+/// relay being left would undo the first one's transition.
+fn moves_without_transition(
+    current: &crate::types::NetworkParams,
+    wanted: &crate::types::NetworkParams,
+) -> bool {
+    if wanted.relay == current.relay {
+        return wanted.leaving != current.leaving;
+    }
+    match (current.relay.as_deref(), wanted.relay.as_deref()) {
+        // A first relay: nobody was reached through one to be cut off.
+        (None, Some(_)) => false,
+        (Some(_), None) | (None, None) => true,
+        (Some(old), Some(_)) => wanted.leaving.as_ref().is_none_or(|leaving| leaving.relay != old),
+    }
 }
 
 /// Judges one non-genesis operation against the currently-valid set.

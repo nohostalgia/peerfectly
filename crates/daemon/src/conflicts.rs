@@ -53,6 +53,15 @@ pub enum Conflict {
         /// That network's local label.
         network: String,
     },
+    /// A route of this machine's own into private space, through one of its
+    /// interfaces: somewhere this machine already reaches another way, such as
+    /// a company VPN's `10.0.0.0/8` (F-26). It wins whichever came first.
+    Route {
+        /// The route's destination, as written in the table.
+        route: Subnet,
+        /// The platform's index of the interface it leaves through.
+        interface: u32,
+    },
     /// Excluded by a person: on this device alone (`route exclude`), or by
     /// the network's admins for every device (`route exclude --everywhere`).
     Excluded {
@@ -111,6 +120,14 @@ impl fmt::Display for Conflict {
                 write!(f, "this device's address in network {network}")
             }
             Self::BlockOf { network } => write!(f, "the IPv4 block of network {network}"),
+            Self::Route { route, interface } => {
+                let network = Ipv4Addr::from(u32::from(route.address) & mask(route.prefix_len));
+                write!(
+                    f,
+                    "this device's route to {network}/{} through its interface {interface}",
+                    route.prefix_len
+                )
+            }
             Self::Excluded { everywhere: false } => write!(f, "a block excluded on this device"),
             Self::Excluded { everywhere: true } => {
                 write!(f, "a block the network's admins excluded")
@@ -260,6 +277,21 @@ pub fn holes_excluding(
             hole(subnet.address, subnet.prefix_len, Conflict::LocalSubnet(*subnet));
         }
     }
+    // A route of this machine's into private space: whatever made it, a
+    // company VPN or a router reaching another site, put it there before any
+    // network of a third party could ask for those addresses, or will after,
+    // and wins either way. Not a default route, nor one wider than a private
+    // block: those carry the internet (a full-tunnel VPN's two halves), and
+    // claim no private space in particular.
+    for interface in usable() {
+        for route in interface.routes.iter().filter(|route| claims_private_space(route)) {
+            hole(
+                route.address,
+                route.prefix_len,
+                Conflict::Route { route: *route, interface: interface.index },
+            );
+        }
+    }
     for (blocks, everywhere) in [(&excluded.everywhere, true), (&excluded.here, false)] {
         for excluded in blocks {
             hole(
@@ -270,6 +302,18 @@ pub fn holes_excluding(
         }
     }
     holes
+}
+
+/// Whether `route` lies inside, or is, one of the blocks a network's IPv4 may
+/// be in: the RFC 1918 blocks, the shared address space and the benchmarking
+/// block. A route wider than all of them, the default route included, carries
+/// the internet and claims none of them.
+#[must_use]
+pub fn claims_private_space(route: &Subnet) -> bool {
+    roster::types::IPV4_RANGE_BLOCKS.iter().any(|(base, len)| {
+        route.prefix_len >= *len
+            && u32::from(route.address) & mask(*len) == u32::from_be_bytes(*base) & mask(*len)
+    })
 }
 
 /// The networks up on this device whose blocks overlap `block`: what bringing
@@ -335,6 +379,7 @@ mod tests {
             subnets: vec![Subnet { address: Ipv4Addr::new(192, 168, 1, 40), prefix_len: 24 }],
             gateways: vec![Ipv4Addr::new(192, 168, 1, 1)],
             resolvers: vec![Ipv4Addr::new(192, 168, 1, 53)],
+            routes: Vec::new(),
             up: true,
             running: true,
             multicast: true,
@@ -361,6 +406,109 @@ mod tests {
     ) -> Option<Conflict> {
         let holes = holes("casa", block(in_block), local, &relay(), others);
         withheld_by(&holes, address).cloned()
+    }
+
+    /// A company VPN's adapter, on its own subnet, routing `routes` into it.
+    fn vpn(routes: &[(Ipv4Addr, u8)]) -> LocalInterface {
+        LocalInterface {
+            index: 12,
+            ipv4: vec![Ipv4Addr::new(10, 8, 0, 5)],
+            subnets: vec![Subnet { address: Ipv4Addr::new(10, 8, 0, 5), prefix_len: 24 }],
+            gateways: Vec::new(),
+            resolvers: Vec::new(),
+            routes: routes
+                .iter()
+                .map(|(address, prefix_len)| Subnet { address: *address, prefix_len: *prefix_len })
+                .collect(),
+            up: true,
+            running: true,
+            multicast: false,
+            loopback: false,
+        }
+    }
+
+    /// **A route into private space this machine already holds is a hole**
+    /// (F-26): a company VPN's `10.0.0.0/8` takes the whole of a network's
+    /// `10.20.0.0/16`, so nothing of it goes into peerfectly's adapter.
+    #[test]
+    fn a_vpn_route_into_private_space_takes_the_block() {
+        let local = [wifi(), vpn(&[(Ipv4Addr::new(10, 0, 0, 0), 8)])];
+        let holes = holes("casa", block("10.20.0.0/16"), &local, &relay(), &[]);
+        assert!(routed(block("10.20.0.0/16"), &holes).is_empty(), "nothing routed: {holes:?}");
+        let why = withheld_by(&holes, Ipv4Addr::new(10, 20, 1, 5)).cloned();
+        assert_eq!(
+            why,
+            Some(Conflict::Route {
+                route: Subnet { address: Ipv4Addr::new(10, 0, 0, 0), prefix_len: 8 },
+                interface: 12,
+            })
+        );
+        let said = why.unwrap().to_string();
+        assert!(said.contains("10.0.0.0/8") && said.contains("interface 12"), "{said}");
+    }
+
+    /// A narrower route takes only its part: the rest of the block is routed.
+    #[test]
+    fn a_narrower_route_takes_only_its_part() {
+        let local = [vpn(&[(Ipv4Addr::new(100, 83, 4, 0), 24)])];
+        let holes = holes("casa", block("100.83.0.0/16"), &local, &relay(), &[]);
+        assert!(withheld_by(&holes, Ipv4Addr::new(100, 83, 4, 9)).is_some());
+        assert!(withheld_by(&holes, Ipv4Addr::new(100, 83, 5, 9)).is_none(), "{holes:?}");
+    }
+
+    /// **A full-tunnel VPN makes no hole**: its two halves and a default route
+    /// carry the internet, and claim no private block in particular.
+    #[test]
+    fn a_full_tunnel_vpn_makes_no_hole() {
+        let local = [vpn(&[
+            (Ipv4Addr::new(0, 0, 0, 0), 1),
+            (Ipv4Addr::new(128, 0, 0, 0), 1),
+            (Ipv4Addr::new(0, 0, 0, 0), 0),
+        ])];
+        let holes = holes("casa", block("10.20.0.0/16"), &local, &relay(), &[]);
+        assert!(holes.is_empty(), "{holes:?}");
+        assert!(!claims_private_space(&Subnet {
+            address: Ipv4Addr::new(0, 0, 0, 0),
+            prefix_len: 4
+        }));
+        assert!(claims_private_space(&Subnet {
+            address: Ipv4Addr::new(172, 20, 0, 0),
+            prefix_len: 16
+        }));
+        assert!(
+            !claims_private_space(&Subnet { address: Ipv4Addr::new(172, 0, 0, 0), prefix_len: 8 }),
+            "wider than 172.16/12 is not inside it"
+        );
+    }
+
+    /// **The hole goes with the route**: the same machine without it routes the
+    /// block whole again.
+    #[test]
+    fn the_hole_goes_with_the_route() {
+        let with = [vpn(&[(Ipv4Addr::new(10, 0, 0, 0), 8)])];
+        assert!(!holes("casa", block("10.20.0.0/16"), &with, &relay(), &[]).is_empty());
+        let without = [vpn(&[])];
+        let holes = holes("casa", block("10.20.0.0/16"), &without, &relay(), &[]);
+        assert_eq!(routed(block("10.20.0.0/16"), &holes), [(Ipv4Addr::new(10, 20, 0, 0), 16)]);
+    }
+
+    /// Routes are given to the interface they leave through, and one through
+    /// an interface not listed, this daemon's own adapter, is dropped.
+    #[test]
+    fn routes_join_the_interface_they_leave_through() {
+        let joined = crate::connectivity::with_routes(
+            vec![wifi(), vpn(&[])],
+            [
+                (12, Ipv4Addr::new(10, 0, 0, 0), 8),
+                (12, Ipv4Addr::new(10, 0, 0, 0), 8),
+                (99, Ipv4Addr::new(10, 1, 0, 0), 16),
+            ],
+        );
+        assert!(joined.first().unwrap().routes.is_empty());
+        assert_eq!(
+            joined.get(1).unwrap().routes,
+            [Subnet { address: Ipv4Addr::new(10, 0, 0, 0), prefix_len: 8 }]
+        );
     }
 
     #[test]
@@ -420,6 +568,7 @@ mod tests {
             subnets: vec![Subnet { address: Ipv4Addr::new(100, 72, 5, 9), prefix_len: 30 }],
             gateways: vec![Ipv4Addr::new(100, 72, 5, 10)],
             resolvers: Vec::new(),
+            routes: Vec::new(),
             up: true,
             running: true,
             multicast: false,

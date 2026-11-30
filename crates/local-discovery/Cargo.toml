@@ -17,7 +17,8 @@ getrandom.workspace = true
 # malleability and a decoder fed attacker-chosen bytes, which is where this kind
 # of design goes wrong.
 chacha20poly1305 = "0.11"
-tokio.workspace = true
+# Its own socket, which the workspace's defaults do not carry.
+tokio = { workspace = true, features = ["net"] }
 # To set SO_REUSEADDR before binding. Several listeners must be able to join one
 # multicast group and port on a host — two nodes side by side, or a node and a
 # test — and tokio's `bind` gives no way to set it.

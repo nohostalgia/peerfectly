@@ -1,0 +1,85 @@
+# Fuzz targets for every decoder of bytes from a member or a stranger (F-35):
+# what a roster operation, a root, an attestation, a roster-sync message, an
+# enrolment message, the evidence shown at a session's opening, a local
+# announcement and a binding frame are read with.
+#
+# A workspace of its own, on the nightly toolchain pinned in
+# fuzz/rust-toolchain.toml: cargo-fuzz needs nightly, and nothing shipped is
+# built with it.
+#
+#   sh scripts/fuzz.sh [seconds per target] [target...]
+[workspace]
+
+[package]
+name = "peerfectly-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+roster = { path = "../crates/roster" }
+roster-sync = { path = "../crates/roster-sync" }
+enrollment = { path = "../crates/enrollment" }
+local-discovery = { path = "../crates/local-discovery" }
+transport-wire = { path = "../crates/transport-wire" }
+
+[[bin]]
+name = "roster_operation"
+path = "fuzz_targets/roster_operation.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "roster_root"
+path = "fuzz_targets/roster_root.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "roster_attestation"
+path = "fuzz_targets/roster_attestation.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sync_message"
+path = "fuzz_targets/sync_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "enrolment_message"
+path = "fuzz_targets/enrolment_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session_evidence"
+path = "fuzz_targets/session_evidence.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "announcement"
+path = "fuzz_targets/announcement.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire_frame"
+path = "fuzz_targets/wire_frame.rs"
+test = false
+doc = false
+bench = false

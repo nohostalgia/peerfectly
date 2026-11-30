@@ -149,8 +149,16 @@ pub async fn start(settings: &Settings) -> Result<Running, String> {
         identity = identity.display(),
         extra = settings.extra.as_deref().unwrap_or_default(),
     );
-    let config = convesso_tokio::relay_config::parse(&text)
+    let mut config = convesso_tokio::relay_config::parse(&text)
         .map_err(|cause| format!("the relay's configuration: {cause}"))?;
+    // Open unless the extra configuration lists who may use it. A relay carries
+    // the members of any network, and nothing a network trusts rests on it: a
+    // member's sessions are authenticated end to end by the roster's keys. The
+    // relay convesso hardened refuses to start without saying so, so it is
+    // said here, where the program is, rather than left to each host.
+    if config.allowlist.is_none() {
+        config.open = true;
+    }
     let relay = convesso_tokio::relay_config::start(&config)
         .await
         .map_err(|cause| format!("the relay did not start: {cause}"))?;

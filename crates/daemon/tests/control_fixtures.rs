@@ -59,6 +59,14 @@ fn report() -> Report {
             relay: "https://old-relay.example:443".to_owned(),
             until: at(1_758_300_000),
         }),
+        // And who moved it there, as every device says until the next move.
+        relay_moved: Some(daemon::control::RelayMoved {
+            relay: "https://relay.example:443".to_owned(),
+            by: Some("pc".to_owned()),
+            at: 1_758_200_000_000,
+        }),
+        names_withheld: None,
+        windowless: false,
         ipv4_block: Some("100.83.0.0/16".to_owned()),
         // Every act a branch can show, two to an equivocation.
         accused: vec![
@@ -177,6 +185,9 @@ fn report() -> Report {
         anchors: Vec::new(),
         relay: None,
         relay_leaving: None,
+        relay_moved: None,
+        names_withheld: None,
+        windowless: false,
         ipv4_block: None,
         accused: vec![Accused {
             device: named(Some("build-box"), "5f6a-7b8c-9d0e-1f2a"),
@@ -291,6 +302,8 @@ fn outcomes() -> Vec<Outcome> {
             label: "joining".to_owned(),
             fingerprint: "AB12-CD34-EF56-7890-1234".to_owned(),
             conflicts: vec!["100.64.0.0/10 overlaps 100.64.0.0/10, the block of `casa` on this device".to_owned()],
+            block: "10.20.0.0/16".to_owned(),
+            suffix: "casa.internal".to_owned(),
         },
         // An invite issued, which the daemon goes on dialling once the command
         // that issued it has closed.

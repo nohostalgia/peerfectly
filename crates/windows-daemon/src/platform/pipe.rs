@@ -74,9 +74,9 @@ pub fn name() -> String {
 /// Who may use the control channel, and from what integrity.
 ///
 /// ```text
-/// D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)S:(ML;;NW;;;LW)
+/// D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)S:(ML;;NW;;;ME)
 ///   │ └─ the system  └─ admins  └─ anybody    └─ and nothing
-///   │                             logged in      below Low
+///   │                             logged in      below Medium
 ///   └─ and nothing inherited from wherever pipes live
 /// ```
 ///
@@ -88,15 +88,21 @@ pub fn name() -> String {
 /// another instance of a named pipe is one of the rights `GA` carries, and a
 /// client able to do that could take the next connection meant for the daemon.
 ///
-/// `S:(ML;;NW;;;LW)` is the half that a DACL cannot say. The daemon runs as the
+/// `S:(ML;;NW;;;ME)` is the half that a DACL cannot say. The daemon runs as the
 /// system, so the pipe would otherwise carry the system's own integrity and no
-/// ordinary process could write to it whatever the DACL said. `LW` is the low
-/// label and `NW` is no-write-up, which together mean: anything at low integrity
-/// or above may write, which is everything a person runs.
+/// ordinary process could write to it whatever the DACL said. `ME` is the medium
+/// label and `NW` is no-write-up, which together mean: anything at medium
+/// integrity or above may write, which is everything a person runs in the
+/// ordinary way, the command line and the tray included.
+///
+/// **Not low** (`LW`, which this once was). A process at low integrity is one
+/// something chose to sandbox: a browser's renderer, a document viewer's
+/// protected mode. Such a process of the person's could otherwise read the
+/// state of the person's networks and bring them up or down.
 ///
 /// A browser is not in that list and cannot be: this is not a port. See the
 /// module's note on §7.3.
-pub const WHO_MAY_USE_IT: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)S:(ML;;NW;;;LW)";
+pub const WHO_MAY_USE_IT: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)S:(ML;;NW;;;ME)";
 
 /// Listens for command-line clients.
 ///
@@ -304,9 +310,29 @@ mod tests {
             "besides the system and administrators, exactly the people logged in: {carried}"
         );
         assert!(
-            carried.contains("(ML;;NW;;;LW)"),
-            "and low enough that an ordinary console may write to it: {carried}"
+            carried.contains("(ML;;NW;;;ME)"),
+            "medium: an ordinary console may write to it, a sandboxed process may not: {carried}"
         );
+    }
+
+    /// **A sandboxed process of the same person is kept out, and the person is
+    /// not**: the same account, opening for writing, at low and at medium
+    /// integrity.
+    ///
+    /// Two pipes, because a successful open takes an instance (see below).
+    #[tokio::test]
+    async fn a_low_integrity_process_cannot_write_to_the_channel() {
+        let low = format!(r"\\.\pipe\peerfectly-test-low-{}", std::process::id());
+        let medium = low.replace("low", "medium");
+        let _low = listen_at(&low).expect("listens");
+        let _medium = listen_at(&medium).expect("listens");
+        let open = |path: &str| std::fs::OpenOptions::new().read(true).write(true).open(path);
+
+        let refused = super::super::who::at_low_integrity(|| open(&low))
+            .expect_err("low integrity may not write up to a medium label");
+        assert_eq!(io::ErrorKind::PermissionDenied, refused.kind(), "{refused}");
+
+        assert!(open(&medium).is_ok(), "the person's own console, at medium, may");
     }
 
     /// The two halves of the descriptor are both there to be read — **and asking

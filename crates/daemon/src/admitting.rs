@@ -235,8 +235,15 @@ async fn bring(
         .verify(&introduction.transport, &material)
         .map_err(|cause| cause.to_string())?;
 
+    // The root the invite's anchor signed goes before anything that can be
+    // checked only once it is all in: the joiner takes nothing until it has
+    // checked this one (F-25). Without one there is no delivery it would
+    // adopt, and it is told so by the first message not being this.
+    if let Some(root) = &delivery.snapshot {
+        send(&mut channel, &Message::Anchor { root: root.clone() }, deadline).await?;
+    }
     // Where this roster was compacted its log no longer reaches the genesis, so
-    // the state beneath it goes first, in as many parts as it takes.
+    // the state beneath it goes next, in as many parts as it takes.
     if let Some(base) = &delivery.base {
         let pieces = roster::transfer::pieces_of(&base.state);
         for part in pieces.chunks(enrollment::exchange::BASE_PIECES_PER_MESSAGE) {

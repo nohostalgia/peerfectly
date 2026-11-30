@@ -6,7 +6,7 @@
 # `node` is what a testbed machine runs, and `tests` runs the tests that need a
 # kernel, a TPM and root — the `#[ignore]`d ones.
 
-FROM rust:1.95-bookworm AS build
+FROM rust:1.95-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1 AS build
 # `libtss2-dev` for `tss-esapi`, which links the system's TSS.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libtss2-dev pkg-config \
@@ -22,7 +22,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && cp target/release/peerfectlyd target/release/peerfectly /usr/local/bin/
 
 # What the programs need at run time, and what a person needs to look.
-FROM debian:bookworm-slim AS node
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS node
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         libtss2-esys-3.0.2-0 libtss2-tctildr0 libtss2-mu0 libtss2-sys1 \

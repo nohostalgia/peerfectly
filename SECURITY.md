@@ -5,9 +5,14 @@ you, and please report it privately first.
 
 ## Status
 
-**The code has not been audited.** It's pre-release (0.1), maintained by one person, and the
-protocol may still change. Only the latest `main` is supported: there are no older releases to
-patch.
+**The code has not been audited by a third party.** It is pre-1.0 (0.7), maintained by one person,
+and the protocol may still change. Only the latest release is supported: there is no older line to
+patch. The owner's own review of 2026-11 and the fixes that followed are in the history; the
+accepted limits are in `DESIGN.md` §6.2.
+
+Sessions run over [convesso](https://github.com/nohostalgia/convesso) with its 2026-11 hardening:
+freshness in every first contact, the first contact's type bound in the handshake, and limits per
+address prefix on the relay. A release says when its devices no longer talk to an earlier one.
 
 ## How to report
 

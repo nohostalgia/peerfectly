@@ -549,6 +549,23 @@ pub struct RelayLeaving {
     pub until: SystemTime,
 }
 
+/// Who moved a network's relay to the one it is on, and when (F-24).
+///
+/// Said on every device because an unannounced move is the clearest sign that
+/// something is wrong: an admin's relay can see who talks to whom, and drop the
+/// founder's sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayMoved {
+    /// The relay moved to: what this says is about that relay alone.
+    pub relay: String,
+    /// The device that signed the move, as it is named; `None` for the
+    /// founder's words.
+    pub by: Option<String>,
+    /// When the move was signed, as the operation says, in milliseconds since
+    /// the epoch.
+    pub at: u64,
+}
+
 /// One network this device holds, as the report describes it.
 ///
 /// Everything here belongs to one network and is true of no other. A report that
@@ -621,6 +638,19 @@ pub struct Network {
     /// not come back yet. `None` after the end, whatever the parameters still say.
     #[serde(default)]
     pub relay_leaving: Option<RelayLeaving>,
+    /// Who moved the relay to the one it is on, and when, where it was moved
+    /// at all: on every device, until the next move.
+    #[serde(default)]
+    pub relay_moved: Option<RelayMoved>,
+    /// Why the network's names are not answered on this machine, where they
+    /// are not: the domain this machine already sends elsewhere that the
+    /// suffix would take, and where it goes (F-26).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub names_withheld: Option<String>,
+    /// Whether the network has no freshness window: a revocation then does
+    /// not bind on a device cut off from the network (F-27).
+    #[serde(default)]
+    pub windowless: bool,
     /// The network's IPv4 block, `a.b.c.d/len`, once the parameters are known:
     /// every device's address is its base plus the device's offset.
     #[serde(default)]
@@ -2256,8 +2286,7 @@ impl Command {
     }
 
     /// The usage line for moving a network to another relay.
-    pub const RELAY_USAGE: &'static str =
-        "peerfectly relay <HOST | https://HOST:PORT | KEY@HOST:PORT> [--network N] [--now]";
+    pub const RELAY_USAGE: &'static str = "peerfectly relay <HOST | https://HOST:PORT | KEY@HOST:PORT> [--network N] [--now --founder]";
 
     /// The usage lines for exposing a service to one network.
     pub const EXPOSE_USAGE: &'static str = "peerfectly expose <network> tcp|udp <port>\n       \
@@ -3015,6 +3044,16 @@ pub enum Outcome {
         /// admin.
         #[serde(default)]
         conflicts: Vec<String>,
+        /// The network's IPv4 block and DNS suffix, as the invite says them:
+        /// shown before anything else happens, since they decide what of this
+        /// device's addresses and names the network will claim (F-26). Empty
+        /// from a daemon before them.
+        #[serde(default)]
+        block: String,
+        /// The network's DNS suffix, as the invite says it; empty where it
+        /// does not.
+        #[serde(default)]
+        suffix: String,
     },
 
     /// An invite was issued, and the daemon dials the device it brings.
@@ -3295,6 +3334,9 @@ mod tests {
             anchors: Vec::new(),
             relay: Some("https://relay.example:443".to_owned()),
             relay_leaving: None,
+            relay_moved: None,
+            names_withheld: None,
+            windowless: false,
             ipv4_block: Some("100.64.0.0/10".to_owned()),
             accused: Vec::new(),
             peers: vec![Peer {

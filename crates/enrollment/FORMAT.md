@@ -119,6 +119,7 @@ or, before a person has approved the request:
 admin  -> joiner  received  { kind }                         (the exchange ends)
 
 or, once a person has approved it:
+admin  -> joiner  anchor    { kind, root }
 admin  -> joiner  base      { kind, root, pieces }           (zero or more)
 admin  -> joiner  batch     { kind, pieces }                 (zero or more)
 admin  -> joiner  admit     { kind, roster, snapshot? }
@@ -156,6 +157,21 @@ invite can send it. It tells the joining device that its request is kept and tha
 waiting on is the next thing. A delivery comes later, in another exchange, from the
 admin or from any full member holding the admission, at the rendezvous or at the
 joining device's own transport key.
+
+A delivery opens with `anchor`: `root` is the root the invite's **anchor** signed
+over a state admitting the joiner, the same snapshot `admit` carries at the end
+(below). The joiner SHALL check it before it takes anything else: its `author`
+is the invite's anchor, its `network` the invite's network, and its signature
+verifies against the key its signer carries under that id. A first message that
+is not `anchor`, or an `anchor` that fails, ends the exchange with nothing kept,
+and the device goes on waiting.
+
+It comes first because a joining device answers whoever reaches its rendezvous:
+the relay's operator, anyone who read the invite. The parts of `base` and `batch`
+can be believed only once they are all in, so taken before anything was proved
+they would cost the joiner memory for every stranger who dials it. A root the
+anchor signed can be checked alone, and none exists before the approval. `admit`
+SHALL carry the same root; one that differs ends the exchange.
 
 Where the admitting side's roster was compacted, its operations no longer reach
 the genesis, and `admit` alone derives nothing. The admitting side then sends,
@@ -214,7 +230,7 @@ one that invited it.
 | One exchange message | 1 MiB |
 | State pieces in one `base` | 14 |
 | Batch pieces in one `batch` | 120 |
-| `base` or `batch` messages in one exchange | 4096 each |
+| `base` or `batch` messages in one exchange | 4096 each, and only after `anchor` |
 | One exchange | 60 seconds |
 
 A declared length is checked against its bound **before** any buffer is reserved,

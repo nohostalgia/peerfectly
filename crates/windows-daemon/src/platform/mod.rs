@@ -10,6 +10,7 @@
 //! question include whether a default route can ever be installed.
 
 pub mod adapter;
+pub mod changes;
 pub mod connectivity;
 pub mod console;
 pub mod custody;

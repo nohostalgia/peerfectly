@@ -72,6 +72,14 @@ pub struct LocalInterface {
     pub gateways: Vec<std::net::Ipv4Addr>,
     /// The IPv4 resolvers it uses.
     pub resolvers: Vec<std::net::Ipv4Addr>,
+    /// The IPv4 routes this machine sends through it, by destination and
+    /// prefix length, from every routing table (F-26).
+    ///
+    /// Read by the platform, which knows its tables; empty where it reads
+    /// none, as on a phone, where only one VPN runs at a time. A route here
+    /// into private space is somewhere this machine already reaches another
+    /// way, and a network that claims it would take it.
+    pub routes: Vec<Subnet>,
     /// Administratively up.
     pub up: bool,
     /// Actually carrying traffic.
@@ -102,10 +110,93 @@ impl Subnet {
     }
 }
 
+/// `interfaces` with `routes` given to the interface each leaves through, as
+/// `(interface index, destination, prefix length)`.
+///
+/// For a platform that reads its own routing tables. A route through an
+/// interface not in the list is dropped: it is one the list does not describe,
+/// such as this daemon's own adapter.
+#[must_use]
+pub fn with_routes(
+    mut interfaces: Vec<LocalInterface>,
+    routes: impl IntoIterator<Item = (u32, std::net::Ipv4Addr, u8)>,
+) -> Vec<LocalInterface> {
+    for (index, destination, prefix_len) in routes {
+        if let Some(interface) = interfaces.iter_mut().find(|interface| interface.index == index) {
+            let route = Subnet { address: destination, prefix_len: prefix_len.min(32) };
+            if !interface.routes.contains(&route) {
+                interface.routes.push(route);
+            }
+        }
+    }
+    // In one order whatever order the table gave them in, so the same routes
+    // read as the same list.
+    for interface in &mut interfaces {
+        interface.routes.sort();
+    }
+    interfaces
+}
+
+/// A DNS domain this machine already sends somewhere other than peerfectly:
+/// a company VPN's `corp.internal`, a search domain the router hands out
+/// (F-26).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutedDomain {
+    /// The domain, lower case, without leading or trailing dots.
+    pub domain: String,
+    /// Where it goes, in a person's words: an NRPT rule, a link of
+    /// systemd-resolved, the search list.
+    pub through: String,
+    /// The interface it belongs to, where it belongs to one: a domain of this
+    /// daemon's own adapter is not somewhere else.
+    pub interface: Option<u32>,
+}
+
+impl RoutedDomain {
+    /// One, its domain written the way every other is compared.
+    #[must_use]
+    pub fn new(domain: &str, through: impl Into<String>, interface: Option<u32>) -> Self {
+        Self {
+            domain: domain.trim().trim_matches('.').to_ascii_lowercase(),
+            through: through.into(),
+            interface,
+        }
+    }
+}
+
+/// The domain among `routed` that a network's `suffix` would take from
+/// wherever it goes now: the same domain, one above it, or one below it.
+///
+/// Where one does, the suffix is not installed on this machine, and the
+/// network's names are not answered here (F-26): a name under it would
+/// otherwise be answered by a third party's roster, or not at all, instead of
+/// by whatever already answers it.
+#[must_use]
+pub fn suffix_conflict<'a>(suffix: &str, routed: &'a [RoutedDomain]) -> Option<&'a RoutedDomain> {
+    let suffix = suffix.trim().trim_matches('.').to_ascii_lowercase();
+    if suffix.is_empty() {
+        return None;
+    }
+    let under =
+        |name: &str, above: &str| name.len() > above.len() && name.ends_with(&format!(".{above}"));
+    routed.iter().find(|routed| {
+        !routed.domain.is_empty()
+            && (routed.domain == suffix
+                || under(&suffix, &routed.domain)
+                || under(&routed.domain, &suffix))
+    })
+}
+
 /// Where the list of interfaces comes from.
 pub trait Interfaces: Send + Sync {
     /// The interfaces this device is on right now.
     fn list(&self) -> Vec<LocalInterface>;
+
+    /// The DNS domains this machine sends somewhere else now (F-26). None
+    /// where the platform reads none.
+    fn routed_domains(&self) -> Vec<RoutedDomain> {
+        Vec::new()
+    }
 }
 
 /// The operating system's own list, as a desktop reads it.
@@ -141,6 +232,9 @@ impl From<&netdev::Interface> for LocalInterface {
                     std::net::IpAddr::V6(_) => None,
                 })
                 .collect(),
+            // netdev reads no routing table: the platform adds them
+            // ([`with_routes`]).
+            routes: Vec::new(),
             up: interface.is_up(),
             running: interface.is_running(),
             multicast: interface.is_multicast(),
@@ -420,5 +514,29 @@ pub(crate) mod testing {
             let transport = MemoryTransport::join(&self.fabric, Arc::clone(identity), state).await;
             Ok(Arc::new(transport))
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "a test reports failure by panicking")]
+mod domain_tests {
+    use super::*;
+
+    fn routed(domain: &str) -> Vec<RoutedDomain> {
+        vec![RoutedDomain::new(domain, "a company VPN", Some(12))]
+    }
+
+    /// **A suffix takes a domain it equals, sits under, or holds** (F-26).
+    #[test]
+    fn a_suffix_that_would_take_a_domain_conflicts() {
+        assert!(suffix_conflict("corp.internal", &routed(".Corp.Internal.")).is_some(), "equal");
+        assert!(suffix_conflict("lab.corp.internal", &routed("corp.internal")).is_some(), "under");
+        assert!(suffix_conflict("corp.internal", &routed("eu.corp.internal")).is_some(), "holds");
+        assert!(suffix_conflict("casa.internal", &routed("corp.internal")).is_none());
+        assert!(
+            suffix_conflict("xcorp.internal", &routed("corp.internal")).is_none(),
+            "a label, not a string, decides"
+        );
+        assert!(suffix_conflict("corp.internal", &[]).is_none());
     }
 }
