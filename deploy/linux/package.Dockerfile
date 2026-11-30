@@ -10,7 +10,7 @@
 # the oldest C library the programs run on, which the install script is told.
 # Built natively for the machine it runs on, x86_64 or aarch64: the image is
 # published for both, and the archive is named after the one it was built on.
-FROM rust:1.95-bookworm AS build
+FROM rust:1.95-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1 AS build
 # `libtss2-dev` for `tss-esapi`, which links the system's TSS.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libtss2-dev pkg-config \

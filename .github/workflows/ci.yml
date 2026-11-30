@@ -100,6 +100,37 @@ jobs:
             cargo clippy -p roster -p enrollment -p tunnel -p light-node -p roster-sync --no-default-features --target "$target" --locked -- -D warnings
           done
 
+  # Every decoder of bytes from a member or a stranger, fuzzed a minute each
+  # (F-35): roster operations, roots and attestations, roster-sync and
+  # enrolment messages, the evidence shown at a session's opening, local
+  # announcements and binding frames. The weekly workflow goes deeper. A crash
+  # fails the job and leaves its input as an artifact.
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the nightly pinned for fuzzing
+        run: cd fuzz && rustup toolchain install
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            fuzz/target
+          key: fuzz-${{ hashFiles('fuzz/rust-toolchain.toml', 'fuzz/Cargo.lock', 'Cargo.lock') }}
+          restore-keys: fuzz-
+      - run: cargo install --locked cargo-fuzz@0.13.2
+      - run: sh scripts/fuzz.sh 60
+      - name: Keep the input that crashed
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-crash
+          path: fuzz/artifacts
+          if-no-files-found: ignore
+
   # Licences, RustSec advisories and sources, against `deny.toml`.
   deny:
     runs-on: ubuntu-latest

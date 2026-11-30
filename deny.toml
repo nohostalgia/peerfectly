@@ -3,10 +3,17 @@
 
 [graph]
 # Every target the project builds for: Windows and Linux daemons share a tree,
-# and a dependency only one of them pulls in still ships.
+# and a dependency only one of them pulls in still ships. The phone's core
+# builds these crates for Android, and the boards build the `no_std` ones for
+# their chips (F-35): a dependency only those targets pull in ships too.
 targets = [
     "x86_64-pc-windows-msvc",
     "x86_64-unknown-linux-gnu",
+    "aarch64-linux-android",
+    "x86_64-linux-android",
+    "riscv32imac-unknown-none-elf",
+    "riscv32imc-unknown-none-elf",
+    "thumbv7em-none-eabihf",
 ]
 
 [advisories]
