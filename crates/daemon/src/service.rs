@@ -475,6 +475,10 @@ pub struct Network {
     /// moved — or a move that ended — rebuilds the transport. Without it a node
     /// keeps the relay it started with until somebody takes it down.
     plan: Mutex<Option<RelayPlan>>,
+    /// The domain this machine already sends elsewhere that the network's
+    /// suffix would take, while there is one: its names are not answered here
+    /// then (F-26).
+    names_withheld: std::sync::Mutex<Option<crate::connectivity::RoutedDomain>>,
 }
 
 /// Which relays a transport is built for, at a moment.
@@ -514,6 +518,7 @@ impl Network {
             driving: Mutex::new(Vec::new()),
             known_at: Mutex::new(known_at),
             plan: Mutex::new(None),
+            names_withheld: std::sync::Mutex::new(None),
         }
     }
 
@@ -527,6 +532,34 @@ impl Network {
     #[must_use]
     pub const fn node(&self) -> &Arc<Node> {
         &self.node
+    }
+
+    /// Records the domain its suffix would take, or that there is none now,
+    /// and says so in its events when that changes.
+    async fn withhold_names(&self, taken: Option<crate::connectivity::RoutedDomain>, node: &Node) {
+        let before = self
+            .names_withheld
+            .lock()
+            .ok()
+            .map(|mut held| core::mem::replace(&mut *held, taken.clone()));
+        if before.as_ref() == Some(&taken) {
+            return;
+        }
+        let said = match &taken {
+            Some(domain) => format!(
+                "this machine already sends {} through {}, which the suffix would take: the \
+                 network's names are not answered here until it goes. Its addresses still work",
+                domain.domain, domain.through
+            ),
+            None => "the network's names are answered here again".to_owned(),
+        };
+        node.record(crate::node::Severity::Event, "names", said).await;
+    }
+
+    /// The domain its suffix would take on this machine, while there is one.
+    #[must_use]
+    pub fn names_withheld(&self) -> Option<crate::connectivity::RoutedDomain> {
+        self.names_withheld.lock().ok().and_then(|held| held.clone())
     }
 
     /// Whether its tunnel is up.
@@ -705,6 +738,12 @@ pub struct Service {
     /// Woken when the platform says the device's network may have changed, so
     /// the interfaces are read at once rather than at the next check.
     interfaces_moved: Arc<tokio::sync::Notify>,
+    /// Whether the platform tells of every change to the interfaces and routes
+    /// (F-26). Then they are read when it does, and not on a timer.
+    notified: std::sync::atomic::AtomicBool,
+    /// The interfaces, with their routes, as last read while changes are
+    /// notified: what reconciling decides on until the next notification.
+    local: std::sync::Mutex<Option<Vec<crate::connectivity::LocalInterface>>>,
     /// Woken when an invite is issued, so the device it brings is dialled at
     /// once rather than at the next interval.
     inviting: Arc<tokio::sync::Notify>,
@@ -988,6 +1027,8 @@ impl Service {
             reconciling: Arc::new(tokio::sync::Notify::new()),
             reconciliation: tokio::sync::Mutex::new(()),
             interfaces_moved: Arc::new(tokio::sync::Notify::new()),
+            notified: std::sync::atomic::AtomicBool::new(false),
+            local: std::sync::Mutex::new(None),
             inviting: Arc::new(tokio::sync::Notify::new()),
             machine: None,
         }
@@ -1532,8 +1573,13 @@ impl Service {
             }
         }
 
-        let (installed, device) =
-            self.lifecycle.up(network.label().as_str(), &state, resolver).await?;
+        // Not over a domain this machine already sends elsewhere (F-26).
+        let taken = self.names_taken_from(&state.params.suffix, &BTreeSet::new());
+        let (installed, device) = self
+            .lifecycle
+            .up_with(network.label().as_str(), &state, resolver, taken.is_none())
+            .await?;
+        network.withhold_names(taken, network.node()).await;
 
         // The device makes the tunnel up, and the transport makes the node
         // reachable. Both start here and nowhere earlier: §2.6c means nothing
@@ -1950,8 +1996,7 @@ impl Service {
         // device's own address on one of them is not a conflict with itself.
         let adapters: Vec<u32> = gathered.iter().map(|each| each.interface.index()).collect();
         let local: Vec<crate::connectivity::LocalInterface> = self
-            .interfaces
-            .list()
+            .local_interfaces()
             .into_iter()
             .filter(|interface| !adapters.contains(&interface.index))
             .collect();
@@ -2013,12 +2058,22 @@ impl Service {
                 }
             };
             node.set_withheld(holes);
+            // The suffix, against the domains this machine sends elsewhere now:
+            // a VPN that came up after the network takes its names back.
+            let own: BTreeSet<u32> = adapters.iter().copied().collect();
+            let taken = self.names_taken_from(&each.state.params.suffix, &own);
             let mut up = each.network.up.lock().await;
-            if let Some(up) = up.as_mut()
-                && let Err(failure) = self.lifecycle.reconcile(up, &plan).await
-            {
-                node.record(crate::node::Severity::Problem, "routes", failure.to_string()).await;
+            if let Some(up) = up.as_mut() {
+                if let Err(failure) = self.lifecycle.reconcile(up, &plan).await {
+                    node.record(crate::node::Severity::Problem, "routes", failure.to_string())
+                        .await;
+                }
+                if let Err(failure) = self.lifecycle.keep_rule(up, taken.is_none()).await {
+                    node.record(crate::node::Severity::Problem, "names", failure.to_string()).await;
+                }
             }
+            drop(up);
+            each.network.withhold_names(taken, node).await;
         }
 
         // Every network's connectivity layer is told what every tunnel of this
@@ -2054,21 +2109,35 @@ impl Service {
         // change of network, and the layer stopped trusting the direct paths it
         // had just found, which with no relay to fall back on lost the LAN
         // (`convesso-reach` 9.2).
+        //
+        // And without their routes, which decide holes and not whether the
+        // device is on another network: a VPN adding a route is a hole to
+        // leave, not a reason for every session to look for new paths.
         let listed = |own: &BTreeSet<u32>| {
-            let mut interfaces = self.interfaces.list();
+            let mut interfaces = self.local_interfaces();
             interfaces.retain(|interface| !own.contains(&interface.index));
             interfaces.sort_by_key(|interface| interface.index);
             interfaces
         };
-        let mut seen = listed(&self.own_adapters().await);
+        let without_routes = |mut interfaces: Vec<crate::connectivity::LocalInterface>| {
+            for interface in &mut interfaces {
+                interface.routes.clear();
+            }
+            interfaces
+        };
+        let mut seen_whole = listed(&self.own_adapters().await);
+        let mut seen = without_routes(seen_whole.clone());
         let mut settling = crate::schedule::Settling::new(seen.clone());
         loop {
-            let woken = tokio::select! {
-                () = self.reconciling.notified() => true,
+            let (woken, told) = tokio::select! {
+                () = self.reconciling.notified() => (true, false),
                 // A check, as the timer's: the interfaces are read now.
-                () = self.interfaces_moved.notified() => false,
-                () = tokio::time::sleep(crate::limits::NETWORK_CHECK) => false,
+                () = self.interfaces_moved.notified() => (false, true),
+                () = tokio::time::sleep(crate::limits::NETWORK_CHECK) => (false, false),
             };
+            // Where the platform tells of every change, the timer's wake reads
+            // nothing: the interfaces are read when it tells (F-26).
+            let woken = woken || (!told && self.notified.load(std::sync::atomic::Ordering::SeqCst));
             // Every wake, notified or not: a roster change can move a relay, and
             // a move ends with nothing arriving to say so — this tick is what
             // notices, within one interval of the end.
@@ -2083,13 +2152,21 @@ impl Service {
             self.keep_checkpoints(false).await;
             if !woken {
                 self.keep_ipv4_addresses().await;
-                let now = listed(&self.own_adapters().await);
+                let whole = listed(&self.own_adapters().await);
+                let now = without_routes(whole.clone());
                 // Catching up waits for a change that holds; reconciling below
                 // follows every change at once, since it contacts nobody.
                 if settling.observe(now.clone()) {
                     self.catch_up_after_moving().await;
                 }
+                // A change of routes alone is reconciled, for its holes, and
+                // told to nobody.
+                let routes_moved = whole != seen_whole;
+                seen_whole = whole;
                 if now == seen {
+                    if routes_moved {
+                        self.reconcile().await;
+                    }
                     continue;
                 }
                 // At once, not once it has settled: a device that changed
@@ -2154,7 +2231,55 @@ impl Service {
     /// leaving Wi-Fi is not left waiting for the next check. Nothing happens if
     /// the interfaces turn out the same.
     pub fn interfaces_may_have_changed(&self) {
+        if let Ok(mut local) = self.local.lock() {
+            *local = None;
+        }
         self.interfaces_moved.notify_one();
+    }
+
+    /// Says the platform will tell of every change to this machine's
+    /// interfaces, addresses and routes, by [`Self::interfaces_may_have_changed`]
+    /// (F-26): from now on they are read when it does, and not every second.
+    ///
+    /// For a platform that subscribed to the system's own notifications. One
+    /// that could not keeps the periodic read, which is the default.
+    pub fn changes_are_notified(&self) {
+        self.notified.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.interfaces_may_have_changed();
+    }
+
+    /// The domain this machine sends somewhere else that `suffix` would take,
+    /// leaving out those of this daemon's own adapters (`own`).
+    fn names_taken_from(
+        &self,
+        suffix: &str,
+        own: &BTreeSet<u32>,
+    ) -> Option<crate::connectivity::RoutedDomain> {
+        let routed: Vec<crate::connectivity::RoutedDomain> = self
+            .interfaces
+            .routed_domains()
+            .into_iter()
+            .filter(|domain| domain.interface.is_none_or(|index| !own.contains(&index)))
+            .collect();
+        crate::connectivity::suffix_conflict(suffix, &routed).cloned()
+    }
+
+    /// This machine's interfaces and their routes: read now, or, while changes
+    /// are notified, as last read since the last notification.
+    fn local_interfaces(&self) -> Vec<crate::connectivity::LocalInterface> {
+        if !self.notified.load(std::sync::atomic::Ordering::SeqCst) {
+            return self.interfaces.list();
+        }
+        if let Ok(local) = self.local.lock()
+            && let Some(held) = local.as_ref()
+        {
+            return held.clone();
+        }
+        let read = self.interfaces.list();
+        if let Ok(mut local) = self.local.lock() {
+            *local = Some(read.clone());
+        }
+        read
     }
 
     /// Tells the connectivity layer of every network that is up that this
@@ -2416,6 +2541,7 @@ impl Service {
                 relay: None,
                 relay_leaving: None,
                 relay_moved: None,
+                names_withheld: None,
                 ipv4_block: None,
                 accused: Vec::new(),
                 peers: Vec::new(),
@@ -2511,6 +2637,9 @@ impl Service {
                 }
             }),
             relay_moved: node.relay_moved(&state.params),
+            names_withheld: network.names_withheld().map(|domain| {
+                format!("{} is already sent through {}", domain.domain, domain.through)
+            }),
             accused: membership.accused,
             peers,
             peer_count,
@@ -7671,8 +7800,24 @@ impl Service {
     ) -> Outcome {
         // Said now, before anything is asked, and carried in the request: the
         // admin approving it sees them too, and may move the network.
+        let (block, suffix) = enrollment::Invite::from_text(&invite)
+            .map(|read| (read.block.to_string(), read.suffix))
+            .unwrap_or_default();
         let conflicts = match enrollment::Invite::from_text(&invite) {
-            Ok(read) => self.join_conflicts(&read.network, &read.block).await,
+            Ok(read) => {
+                let mut said = self.join_conflicts(&read.network, &read.block).await;
+                // And where its suffix would take a domain this machine sends
+                // elsewhere (F-26): its names would not be answered here.
+                if let Some(domain) = self.names_taken_from(&read.suffix, &BTreeSet::new()) {
+                    said.push(format!(
+                        "its suffix {} would take {}, which this device sends through {}: its \
+                         names will not be answered here",
+                        read.suffix, domain.domain, domain.through
+                    ));
+                    said.truncate(enrollment::limits::MAX_CONFLICTS);
+                }
+                said
+            }
             Err(_) => Vec::new(),
         };
         let join = crate::joins::Join {
@@ -7694,7 +7839,7 @@ impl Service {
         }
         let fingerprint = crate::joining::fingerprint(&identity.signing_key().public_key());
         self.run_join(label.clone(), join).await;
-        Outcome::JoinStarted { label: label.to_string(), fingerprint, conflicts }
+        Outcome::JoinStarted { label: label.to_string(), fingerprint, conflicts, block, suffix }
     }
 
     /// Where a network's IPv4 block, as its invite says it, coincides with
@@ -7737,7 +7882,7 @@ impl Service {
         // now, its own adapter among them: the join changes nothing there.
         let interfaces = if held_here { Vec::new() } else { self.interfaces.list() };
         for interface in interfaces {
-            for subnet in interface.subnets {
+            for subnet in &interface.subnets {
                 let taken = crate::founding::Taken {
                     address: subnet.address,
                     prefix_len: subnet.prefix_len,
@@ -7746,6 +7891,22 @@ impl Service {
                     said.push(format!(
                         "{block} overlaps {}/{}, a subnet this device is on",
                         subnet.address, subnet.prefix_len
+                    ));
+                }
+            }
+            // A route into private space this device already holds (F-26):
+            // the network's addresses there are reached by IPv6 only here.
+            for route in interface
+                .routes
+                .iter()
+                .filter(|route| crate::conflicts::claims_private_space(route))
+            {
+                let taken =
+                    crate::founding::Taken { address: route.address, prefix_len: route.prefix_len };
+                if taken.overlaps_block(block) {
+                    said.push(format!(
+                        "{block} overlaps {}/{}, which this device routes through its interface {}",
+                        route.address, route.prefix_len, interface.index
                     ));
                 }
             }
@@ -9467,7 +9628,7 @@ mod tests {
         let _joining = tokio::spawn(Arc::clone(&joiner).reconcile_forever());
         let started =
             joiner.handle(Command::Join { invite, name: "board".to_owned(), admin: false }).await;
-        let Outcome::JoinStarted { label, fingerprint, conflicts } = started else {
+        let Outcome::JoinStarted { label, fingerprint, conflicts, .. } = started else {
             panic!("{started:?}")
         };
         assert_eq!(fingerprint.len(), 24, "{fingerprint}");
@@ -14239,6 +14400,7 @@ mod tests {
             subnets: Vec::new(),
             gateways: Vec::new(),
             resolvers: Vec::new(),
+            routes: Vec::new(),
             up: true,
             running: true,
             multicast: true,
@@ -14366,6 +14528,80 @@ mod tests {
         }
         running.abort();
         assert_eq!(casa.moved(), 1, "told within 300 ms of the platform saying so");
+    }
+
+    /// **A route the machine gains is a hole at once, and no change of network**
+    /// (F-26): told by the platform that something changed, the daemon reads
+    /// the routes, leaves casa's `10.11.0.0/16` to the VPN that now routes
+    /// `10.0.0.0/8`, and tells no transport it moved.
+    #[tokio::test]
+    async fn a_route_gained_is_a_hole_at_once_and_not_a_move() {
+        let watching = Arc::new(crate::connectivity::testing::Watching::new());
+        let (service, _machine, _scratch) =
+            two_networks_over(Arc::clone(&watching) as Arc<dyn Connectivity>).await;
+        let interfaces = Arc::new(Moving(std::sync::Mutex::new(vec![wifi(3, [192, 168, 1, 5])])));
+        let service =
+            Arc::new(service.with_interfaces(
+                Arc::clone(&interfaces) as Arc<dyn crate::connectivity::Interfaces>
+            ));
+        service.changes_are_notified();
+        service.bring_up(Some(&label("casa"))).await.expect("comes up");
+        let casa = watching.handed().into_iter().next().expect("a transport");
+        let node = service.named(&label("casa")).await.expect("casa").node().clone();
+        let running = tokio::spawn(Arc::clone(&service).reconcile_forever());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(node.withheld().is_empty(), "nothing withheld yet");
+
+        // The VPN comes up after the network did.
+        let mut with_vpn = wifi(3, [192, 168, 1, 5]);
+        with_vpn.routes = vec![crate::connectivity::Subnet {
+            address: std::net::Ipv4Addr::new(10, 0, 0, 0),
+            prefix_len: 8,
+        }];
+        *interfaces.0.lock().expect("not poisoned") = vec![with_vpn];
+        service.interfaces_may_have_changed();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while node.withheld().is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        running.abort();
+        let holes = node.withheld();
+        assert!(
+            holes.iter().any(|hole| matches!(hole.why, crate::conflicts::Conflict::Route { .. })),
+            "the VPN's route is a hole: {holes:?}"
+        );
+        assert_eq!(casa.moved(), 0, "and no transport was told it moved");
+    }
+
+    /// **Where changes are notified, the timer reads nothing**: a change the
+    /// platform did not tell of is not seen by waiting.
+    #[tokio::test]
+    async fn where_changes_are_notified_the_timer_reads_nothing() {
+        let watching = Arc::new(crate::connectivity::testing::Watching::new());
+        let (service, _machine, _scratch) =
+            two_networks_over(Arc::clone(&watching) as Arc<dyn Connectivity>).await;
+        let interfaces = Arc::new(Moving(std::sync::Mutex::new(vec![wifi(3, [192, 168, 1, 5])])));
+        let service =
+            Arc::new(service.with_interfaces(
+                Arc::clone(&interfaces) as Arc<dyn crate::connectivity::Interfaces>
+            ));
+        service.changes_are_notified();
+        service.bring_up(Some(&label("casa"))).await.expect("comes up");
+        let casa = watching.handed().into_iter().next().expect("a transport");
+        let running = tokio::spawn(Arc::clone(&service).reconcile_forever());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        *interfaces.0.lock().expect("not poisoned") = vec![wifi(17, [10, 64, 3, 9])];
+        tokio::time::sleep(crate::limits::NETWORK_CHECK * 3).await;
+        assert_eq!(casa.moved(), 0, "not read on the timer");
+
+        service.interfaces_may_have_changed();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        while casa.moved() == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        running.abort();
+        assert_eq!(casa.moved(), 1, "read, and told, when the platform said so");
     }
 
     /// A path through any tunnel of this device is the machine's own traffic

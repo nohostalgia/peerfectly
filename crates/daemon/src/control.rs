@@ -642,6 +642,11 @@ pub struct Network {
     /// at all: on every device, until the next move.
     #[serde(default)]
     pub relay_moved: Option<RelayMoved>,
+    /// Why the network's names are not answered on this machine, where they
+    /// are not: the domain this machine already sends elsewhere that the
+    /// suffix would take, and where it goes (F-26).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub names_withheld: Option<String>,
     /// The network's IPv4 block, `a.b.c.d/len`, once the parameters are known:
     /// every device's address is its base plus the device's offset.
     #[serde(default)]
@@ -3035,6 +3040,16 @@ pub enum Outcome {
         /// admin.
         #[serde(default)]
         conflicts: Vec<String>,
+        /// The network's IPv4 block and DNS suffix, as the invite says them:
+        /// shown before anything else happens, since they decide what of this
+        /// device's addresses and names the network will claim (F-26). Empty
+        /// from a daemon before them.
+        #[serde(default)]
+        block: String,
+        /// The network's DNS suffix, as the invite says it; empty where it
+        /// does not.
+        #[serde(default)]
+        suffix: String,
     },
 
     /// An invite was issued, and the daemon dials the device it brings.
@@ -3316,6 +3331,7 @@ mod tests {
             relay: Some("https://relay.example:443".to_owned()),
             relay_leaving: None,
             relay_moved: None,
+            names_withheld: None,
             ipv4_block: Some("100.64.0.0/10".to_owned()),
             accused: Vec::new(),
             peers: vec![Peer {

@@ -54,8 +54,11 @@ pub struct Up {
     ipv4: Option<Ipv4Addr>,
     /// The routes installed, in the order they went in.
     routes: Vec<Route>,
-    /// The resolution rule installed.
+    /// The resolution rule, installed or not.
     rule: Rule,
+    /// Whether the rule is installed: not where the suffix is a domain this
+    /// machine already sends elsewhere (F-26).
+    rule_held: bool,
 }
 
 impl Up {
@@ -87,6 +90,12 @@ impl Up {
     #[must_use]
     pub const fn rule(&self) -> &Rule {
         &self.rule
+    }
+
+    /// Whether the resolution rule is installed.
+    #[must_use]
+    pub const fn rule_held(&self) -> bool {
+        self.rule_held
     }
 }
 
@@ -130,6 +139,23 @@ impl Lifecycle {
         state: &RosterState,
         resolver: Ipv6Addr,
     ) -> Result<(Up, std::sync::Arc<dyn tunnel::Packets>)> {
+        self.up_with(network, state, resolver, true).await
+    }
+
+    /// As [`Self::up`], installing the resolution rule only where `rule` says
+    /// so: not where the suffix is a domain this machine already sends
+    /// elsewhere (F-26). Its addresses come up either way.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::up`].
+    pub async fn up_with(
+        &self,
+        network: &str,
+        state: &RosterState,
+        resolver: Ipv6Addr,
+        rule_wanted: bool,
+    ) -> Result<(Up, std::sync::Arc<dyn tunnel::Packets>)> {
         // Decided before anything is touched. A plan that cannot be computed is a
         // network that cannot be brought up, and finding that out after creating
         // an adapter would mean tearing one down for nothing.
@@ -169,12 +195,42 @@ impl Lifecycle {
             installed.push(*route);
         }
 
-        if let Err(failure) = self.machine.install_rule(&rule).await {
+        if rule_wanted && let Err(failure) = self.machine.install_rule(&rule).await {
             let left = self.undo(interface, &[resolver.into()], &installed, None).await;
             return Err(Self::wrap(failure, Step::InstallingRule, left));
         }
 
-        Ok((Up { interface, address: resolver, ipv4: None, routes: installed, rule }, device))
+        Ok((
+            Up {
+                interface,
+                address: resolver,
+                ipv4: None,
+                routes: installed,
+                rule,
+                rule_held: rule_wanted,
+            },
+            device,
+        ))
+    }
+
+    /// Installs or removes the resolution rule, as `wanted` says: removed when
+    /// a domain this machine sends elsewhere appears that the suffix would
+    /// take, installed again when it goes (F-26).
+    ///
+    /// # Errors
+    ///
+    /// When the machine refuses either.
+    pub async fn keep_rule(&self, up: &mut Up, wanted: bool) -> Result<()> {
+        if wanted == up.rule_held {
+            return Ok(());
+        }
+        if wanted {
+            self.machine.install_rule(&up.rule).await?;
+        } else {
+            self.machine.remove_rule(&up.rule).await?;
+        }
+        up.rule_held = wanted;
+        Ok(())
     }
 
     /// Brings what is installed while up in line with what is wanted.
@@ -549,6 +605,7 @@ mod tests {
             ipv4: None,
             routes: vec![route],
             rule,
+            rule_held: true,
         };
 
         let failure = lifecycle.down(&up).await.expect_err("the route will not go");
@@ -1003,5 +1060,25 @@ mod tests {
     fn the_last_choice_is_restored_rather_than_defaulted() {
         assert!(resume(Choice::Up));
         assert!(!resume(Choice::Down));
+    }
+
+    /// **A suffix this machine sends elsewhere is not installed, and comes and
+    /// goes with what takes it** (F-26): the addresses come up either way.
+    #[tokio::test]
+    async fn the_rule_is_kept_only_where_nothing_else_takes_the_suffix() {
+        let machine = Arc::new(Recording::new());
+        let lifecycle = Lifecycle::new(Arc::clone(&machine) as Arc<dyn Machine>);
+        let (mut up, _device) =
+            lifecycle.up_with("test", &state(), resolver(), false).await.expect("comes up");
+        assert!(machine.installed().rules.is_empty(), "no rule over a domain taken");
+        assert!(!machine.installed().adapters.is_empty(), "and the adapter is up");
+        assert!(!up.rule_held());
+
+        lifecycle.keep_rule(&mut up, true).await.expect("installs");
+        assert_eq!(machine.installed().rules, vec![up.rule().clone()]);
+        lifecycle.keep_rule(&mut up, true).await.expect("nothing to do");
+        assert_eq!(machine.installed().rules.len(), 1, "not twice");
+        lifecycle.keep_rule(&mut up, false).await.expect("removes");
+        assert!(machine.installed().rules.is_empty());
     }
 }

@@ -520,12 +520,17 @@ impl Cli<'_> {
             println!("asked. An invite made with --admin needs --admin here.");
         }
         match self.ask_and_sign(command).await {
-            Ok(Outcome::JoinStarted { label, fingerprint, conflicts }) => {
+            Ok(Outcome::JoinStarted { label, fingerprint, conflicts, block, suffix }) => {
                 println!();
                 println!("asked to join. This device waits for the admin that invited it.");
                 println!();
                 println!("  its key:  {fingerprint}");
                 println!();
+                // What the network will claim on this device (F-26), said
+                // while the join can still be cancelled.
+                for line in claimed(&block, &suffix) {
+                    println!("{line}");
+                }
                 // Said now, and sent with the request: the admin approving it
                 // may move the network.
                 if !conflicts.is_empty() {
@@ -2284,6 +2289,34 @@ fn joining_from(rest: &[String]) -> Result<daemon::control::Command, String> {
     Ok(daemon::control::Command::Join { invite, name: device_name(rest)?, admin })
 }
 
+/// What a network being joined will claim on this device, in a person's
+/// words: its IPv4 block and its suffix, and a warning where the block is not
+/// in the shared address space, where company VPNs and routers' other sites
+/// rarely are (F-26). Nothing from a daemon that did not say them.
+fn claimed(block: &str, suffix: &str) -> Vec<String> {
+    if block.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![format!("the network's IPv4 block: {block}")];
+    if !suffix.is_empty() {
+        lines.push(format!("the network's names:      *.{suffix}"));
+    }
+    let shared = block.parse::<roster::types::Ipv4Range>().is_ok_and(|range| {
+        let [first, second, ..] = range.address();
+        first == 100 && (64..128).contains(&second)
+    });
+    if !shared {
+        lines.push(
+            "it is outside 100.64.0.0/10. Where this device already reaches those addresses \
+             another way, a VPN or a route, that way wins and the network's devices there are \
+             reached by IPv6 only; cancel the join if this network should not claim them."
+                .to_owned(),
+        );
+    }
+    lines.push(String::new());
+    lines
+}
+
 /// Builds the inviting command from what a person typed.
 fn inviting_from(rest: &[String]) -> Result<daemon::control::Command, String> {
     let name = rest
@@ -3444,6 +3477,8 @@ mod custody {
                 label: "joining".to_owned(),
                 fingerprint: "AB12-CD34-EF56-7890-1234".to_owned(),
                 conflicts: Vec::new(),
+                block: String::new(),
+                suffix: String::new(),
             },
         ]);
         let custody = Willing { unlocks: true, ..Willing::default() };
@@ -3461,6 +3496,8 @@ mod custody {
                 label: "joining".to_owned(),
                 fingerprint: "AB12-CD34-EF56-7890-1234".to_owned(),
                 conflicts: Vec::new(),
+                block: String::new(),
+                suffix: String::new(),
             },
             outcome
         );
@@ -3683,5 +3720,23 @@ mod portable {
         {
             assert!(!code.contains(platform), "`{platform}` in the portable command line");
         }
+    }
+
+    /// **A join says what the network will claim here, and warns outside the
+    /// shared address space** (F-26).
+    #[test]
+    fn a_join_says_what_the_network_claims() {
+        let said = super::claimed("10.20.0.0/16", "corp.internal").join(
+            "
+",
+        );
+        assert!(said.contains("10.20.0.0/16") && said.contains("*.corp.internal"), "{said}");
+        assert!(said.contains("outside 100.64.0.0/10"), "{said}");
+        let shared = super::claimed("100.83.0.0/16", "casa.internal").join(
+            "
+",
+        );
+        assert!(!shared.contains("outside"), "{shared}");
+        assert!(super::claimed("", "").is_empty(), "nothing from an older daemon");
     }
 }

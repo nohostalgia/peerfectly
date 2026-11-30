@@ -594,6 +594,7 @@ mod tests {
             subnets: Vec::new(),
             gateways: Vec::new(),
             resolvers: Vec::new(),
+            routes: Vec::new(),
             up: true,
             running: true,
             multicast: true,

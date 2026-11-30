@@ -221,8 +221,27 @@ async fn start(
             Arc::new(Sockets) as Arc<dyn Resolving>,
             Arc::new(keys),
         )?
-        .with_exposing(Arc::new(firewall.clone()) as Arc<dyn daemon::exposing::Exposing>),
+        .with_exposing(Arc::new(firewall.clone()) as Arc<dyn daemon::exposing::Exposing>)
+        // Each interface with the routes leaving through it, from every table:
+        // a route into private space this machine already holds is a hole in
+        // every network's block (F-26).
+        .with_interfaces(Arc::new(crate::changes::RoutedInterfaces)),
     ));
+
+    // Told by the kernel of every change to links, addresses, routes and rules,
+    // the daemon reads them then and not every second (F-26). Where it cannot
+    // be told, the periodic read stays, and is said.
+    let woken = Arc::downgrade(&service);
+    match crate::changes::subscribe(Arc::new(move || {
+        if let Some(service) = woken.upgrade() {
+            service.interfaces_may_have_changed();
+        }
+    })) {
+        Ok(()) => service.changes_are_notified(),
+        Err(cause) => {
+            tracing::warn!(%cause, "the interfaces and routes are read every second instead");
+        }
+    }
 
     // **Before anything comes up.** Every bring-up writes it again, and refuses
     // when it cannot; this is so the table is there, and current, from the

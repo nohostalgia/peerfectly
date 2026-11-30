@@ -286,6 +286,11 @@ fn status_of(network: &Network) -> Block {
     }
     block.line("devices", counted(network));
     block.line("infrastructure", infrastructure(network));
+    // **Said, with where the domain goes** (F-26): the names of a network whose
+    // suffix this machine already sends elsewhere are not answered here.
+    if let Some(why) = &network.names_withheld {
+        block.line("names", format!("not answered on this device: {why}; addresses still work"));
+    }
     // Where **this** device keeps the key that signs for this network. Never
     // said about a peer: this device cannot see how somebody else holds theirs.
     block.line("signing key", network.custody);
@@ -562,6 +567,7 @@ mod tests {
             relay: Some("https://relay.example:443".to_owned()),
             relay_leaving: None,
             relay_moved: None,
+            names_withheld: None,
             ipv4_block: Some("100.64.0.0/10".to_owned()),
             accused: Vec::new(),
             peers,
@@ -591,6 +597,18 @@ mod tests {
 
         moving.relay_leaving = None;
         assert!(!infrastructure(&moving).contains("old.example"), "nothing, after the end");
+    }
+
+    /// **Names not answered here are said, with why** (F-26).
+    #[test]
+    fn names_withheld_here_are_said() {
+        let mut report = two_networks();
+        if let Some(casa) = report.networks.first_mut() {
+            casa.names_withheld =
+                Some("corp.internal is already sent through the NRPT rule {x}".to_owned());
+        }
+        let drawn = report.to_string();
+        assert!(drawn.contains("not answered on this device: corp.internal"), "{drawn}");
     }
 
     /// **Who moved the relay is said**, by name, or as the founder.

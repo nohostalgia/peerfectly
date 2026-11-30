@@ -525,6 +525,12 @@ fn carry_the_service() -> Result<(), windows_service::Error> {
     saying(ServiceState::Stopped, ServiceControlAccept::empty(), NOW, how)
 }
 
+/// The subscription to Windows' change notifications, for the life of the
+/// process: dropped, it would stop telling the daemon of changes.
+#[cfg(windows)]
+static CHANGES: std::sync::OnceLock<crate::platform::changes::Subscription> =
+    std::sync::OnceLock::new();
+
 /// How long the control manager is asked to allow for starting.
 #[cfg(windows)]
 const STARTS_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
@@ -602,12 +608,34 @@ async fn assemble() -> daemon::Result<std::sync::Arc<daemon::Service>> {
     )?
     .with_exposing(
         Arc::new(crate::platform::firewall::Firewall) as Arc<dyn daemon::exposing::Exposing>
-    );
+    )
+    // Each interface with the routes leaving through it: a route into private
+    // space this machine already holds is a hole in every network's block.
+    .with_interfaces(Arc::new(crate::platform::changes::RoutedInterfaces));
 
     // A network that could not be carried is logged by the daemon, which knows.
     say_what_was_left_behind();
 
-    Ok(Arc::new(service))
+    let service = Arc::new(service);
+    // Told by Windows of every change to interfaces, addresses and routes, the
+    // daemon reads them then and not every second (F-26). Held for the life of
+    // the process; where Windows refuses, the periodic read stays, and is said.
+    let woken = Arc::downgrade(&service);
+    match crate::platform::changes::subscribe(Arc::new(move || {
+        if let Some(service) = woken.upgrade() {
+            service.interfaces_may_have_changed();
+        }
+    })) {
+        Ok(subscription) => {
+            let _kept = CHANGES.set(subscription);
+            service.changes_are_notified();
+        }
+        Err(cause) => {
+            tracing::warn!(%cause, "the interfaces and routes are read every second instead");
+        }
+    }
+
+    Ok(service)
 }
 
 /// Answers the command line for as long as the daemon runs.

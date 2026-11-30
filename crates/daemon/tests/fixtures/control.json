@@ -719,11 +719,13 @@
     },
     {
       "JoinStarted": {
+        "block": "10.20.0.0/16",
         "conflicts": [
           "100.64.0.0/10 overlaps 100.64.0.0/10, the block of `casa` on this device"
         ],
         "fingerprint": "AB12-CD34-EF56-7890-1234",
-        "label": "joining"
+        "label": "joining",
+        "suffix": "casa.internal"
       }
     },
     {

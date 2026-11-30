@@ -103,10 +103,10 @@ matches no device is answered as non-existent; a query from outside is *refused*
 so a rule letting the wrong things through shows up as a refusal rather than as
 this daemon quietly resolving the internet.
 
-## `unsafe`, nine times, and why the count is the wrong measure
+## `unsafe`, eleven times, and why the count is the wrong measure
 
 The design began by saying `unsafe` would be confined to one module. That premise
-was wrong nine times over, and each time the honest answer was the same.
+was wrong eleven times over, and each time the honest answer was the same.
 
 | Module | Calls | Why no safe wrapper exists |
 |---|---|---|
@@ -119,9 +119,11 @@ was wrong nine times over, and each time the honest answer was the same.
 | `platform/desktop.rs` | 5 | the tray's dark menus are an undocumented export found by ordinal, the elevation prompt is the shell's, and the tray's start-up messages need a message window |
 | `programs/daemon.rs` | 1 | the service callback the control manager passes a raw argument vector |
 | `platform/console.rs` | 4 | a console's echo: off for a passphrase-like prompt, and back on at every start where an interrupted one left it off |
+| `platform/firewall.rs` | 22 | the Windows Firewall's COM interfaces, for the daemon's one rule |
+| `platform/changes.rs` | 5 | being told of changes to interfaces, addresses and routes (F-26): IP Helper's notifications have no wrapper |
 
-Each carries its own `#[allow(unsafe_code, reason = ...)]`, and a scan asserts no
-ninth place has any.
+Each carries its own `#[allow(unsafe_code, reason = ...)]`: the crate denies
+`unsafe` everywhere else.
 
 The last is the odd one, and it is listed rather than excused: **none of it is
 hand-written.** `windows_service::define_windows_service!` generates a callback
