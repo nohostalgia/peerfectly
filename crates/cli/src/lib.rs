@@ -2773,7 +2773,6 @@ mod tests {
         assert_eq!(named_after(None), None);
     }
 
-
     fn words(text: &str) -> Vec<String> {
         text.split_whitespace().map(str::to_owned).collect()
     }

@@ -15,6 +15,7 @@ fn the_unsafe_modules_are_accounted_for() {
     }
 
     let sources: &[(&str, &str)] = &[
+        ("changes.rs", include_str!("../src/changes.rs")),
         ("custody/command_line.rs", include_str!("../src/custody/command_line.rs")),
         ("custody/keys.rs", include_str!("../src/custody/keys.rs")),
         ("custody/mod.rs", include_str!("../src/custody/mod.rs")),
