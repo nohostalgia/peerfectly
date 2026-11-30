@@ -59,6 +59,12 @@ fn report() -> Report {
             relay: "https://old-relay.example:443".to_owned(),
             until: at(1_758_300_000),
         }),
+        // And who moved it there, as every device says until the next move.
+        relay_moved: Some(daemon::control::RelayMoved {
+            relay: "https://relay.example:443".to_owned(),
+            by: Some("pc".to_owned()),
+            at: 1_758_200_000_000,
+        }),
         ipv4_block: Some("100.83.0.0/16".to_owned()),
         // Every act a branch can show, two to an equivocation.
         accused: vec![
@@ -177,6 +183,7 @@ fn report() -> Report {
         anchors: Vec::new(),
         relay: None,
         relay_leaving: None,
+        relay_moved: None,
         ipv4_block: None,
         accused: vec![Accused {
             device: named(Some("build-box"), "5f6a-7b8c-9d0e-1f2a"),

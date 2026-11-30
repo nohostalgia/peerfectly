@@ -285,6 +285,16 @@ pub struct Node {
     /// When this node last caught up with its neighbours because a session was
     /// refused for want of a member it may simply not have heard of yet.
     caught_up: std::sync::Mutex<Option<tokio::time::Instant>>,
+    /// The relay moves this device has seen, and the relay it stays on while
+    /// one lasts (`roster::moves`, F-24): what the transport is told to
+    /// follow, rather than the signed end a turned admin chose.
+    held_move: std::sync::Mutex<roster::moves::HeldMove>,
+    /// Who signed the move the network's relay is on, and when, read once as
+    /// the move is first seen: what `status` says.
+    relay_moved: std::sync::Mutex<Option<crate::control::RelayMoved>>,
+    /// The relay the mover was last looked for, found or not, so a relay
+    /// nobody ever moved to is looked for once and not at every check.
+    mover_looked_for: std::sync::Mutex<Option<Option<String>>>,
 }
 
 /// How long a neighbour that did not answer is left alone.
@@ -332,6 +342,14 @@ impl Node {
             // A log with no directory keeps nothing beside it: there is nothing
             // to have lost.
             None => BTreeSet::new(),
+        };
+
+        // The relay moves seen, kept beside the log. One that cannot be read is
+        // nothing held: the next move seen is held from then, the same floor
+        // counted later.
+        let (held_move, relay_moved) = match log.path().parent() {
+            Some(directory) => crate::state::read_held_move(&crate::state::Paths::under(directory)),
+            None => (roster::moves::HeldMove::default(), None),
         };
 
         // Every network's directory is named after its label, and the log sits
@@ -419,6 +437,9 @@ impl Node {
             unanswered: std::sync::Mutex::new(BTreeMap::new()),
             spreading: tokio::sync::Notify::new(),
             caught_up: std::sync::Mutex::new(None),
+            held_move: std::sync::Mutex::new(held_move),
+            relay_moved: std::sync::Mutex::new(relay_moved),
+            mover_looked_for: std::sync::Mutex::new(None),
         }
     }
 
@@ -1704,6 +1725,114 @@ impl Node {
         self.syncer.lock().await.roster().state()
     }
 
+    /// `state` as this device follows it: the relay being left replaced by the
+    /// relay this device holds while a move it saw lasts (`roster::moves`).
+    ///
+    /// **For what decides where this device is reached, and nothing else**:
+    /// the transport, the relay plan and the report. The parameters coming back
+    /// are not the network's: nothing signs, sends or derives from them.
+    ///
+    /// Each call takes in what it is given, keeping what changed beside the log,
+    /// and looks up once who signed a move to a relay not looked up before.
+    pub async fn followed(&self, mut state: RosterState) -> RosterState {
+        let now = crate::clock::now_ms();
+        let window_ms = match state.params.snapshot_window {
+            0 => roster::limits::DEFAULT_SNAPSHOT_WINDOW,
+            seconds => seconds,
+        }
+        .saturating_mul(1_000);
+        let Some((changed, held)) = self.held_move.lock().ok().map(|mut held| {
+            let changed = held.observe(&state.params, now, window_ms);
+            (changed, held.clone())
+        }) else {
+            return state;
+        };
+        let look = self
+            .mover_looked_for
+            .lock()
+            .is_ok_and(|looked| looked.as_ref() != Some(&state.params.relay));
+        if changed || look {
+            let moved = self.relay_mover(&state).await;
+            if let Ok(mut looked) = self.mover_looked_for.lock() {
+                *looked = Some(state.params.relay.clone());
+            }
+            let before = self.relay_moved.lock().ok().and_then(|kept| kept.clone());
+            if let Ok(mut kept) = self.relay_moved.lock() {
+                kept.clone_from(&moved);
+            }
+            if (changed || before != moved)
+                && let Some(paths) = self.paths()
+                && let Err(cause) = crate::state::write_held_move(&paths, &held, moved.as_ref())
+            {
+                self.record(Severity::Problem, "relay", cause).await;
+            }
+        }
+        state.params = held.applied(&state.params, now);
+        state
+    }
+
+    /// Who moved the network's relay to the one it is on, and when, where it
+    /// was moved at all.
+    #[must_use]
+    pub fn relay_moved(
+        &self,
+        params: &roster::types::NetworkParams,
+    ) -> Option<crate::control::RelayMoved> {
+        let kept = self.relay_moved.lock().ok()?.clone()?;
+        (Some(&kept.relay) == params.relay.as_ref()).then_some(kept)
+    }
+
+    /// The operation that moved the network to the relay `state` names: the
+    /// first valid one naming it after the last naming another. Its author's
+    /// name and time, or `None` where the relay is the founding one, or where
+    /// this device holds no history (a light member).
+    async fn relay_mover(&self, state: &RosterState) -> Option<crate::control::RelayMoved> {
+        let relay = state.params.relay.clone()?;
+        let depths = self.depths().await;
+        let (held, _) = self.held_with_verdicts().await?;
+        let valid: Vec<&roster::sign::VerifiedOperation> = held
+            .iter()
+            .filter(|(_, reason)| reason.is_none())
+            .map(|(operation, _)| operation)
+            .collect();
+        let setting = |operation: &&roster::sign::VerifiedOperation| match &operation.core().body {
+            roster::types::OperationBody::SetNetwork(params) => Some(params.relay.clone()),
+            _ => None,
+        };
+        let depth = |operation: &roster::sign::VerifiedOperation| {
+            depths.get(&operation.id()).copied().unwrap_or(0)
+        };
+        let other_since = valid
+            .iter()
+            .filter(|operation| {
+                setting(operation).is_some_and(|named| named.as_ref() != Some(&relay))
+            })
+            .map(|operation| depth(operation))
+            .max();
+        let mover = valid
+            .iter()
+            .filter(|operation| {
+                setting(operation).is_some_and(|named| named.as_ref() == Some(&relay))
+            })
+            .filter(|operation| other_since.is_none_or(|since| depth(operation) > since))
+            .min_by_key(|operation| (depth(operation), operation.core().ts))?;
+        let founders: Vec<roster::id::KeyId> = core::iter::once(state.params.founder.signing_id())
+            .chain(valid.iter().filter_map(|operation| match &operation.core().body {
+                roster::types::OperationBody::CreateNetwork { params, .. }
+                | roster::types::OperationBody::SetNetwork(params) => {
+                    Some(params.founder.signing_id())
+                }
+                _ => None,
+            }))
+            .collect();
+        let author = mover.core().author;
+        let by = (!founders.contains(&author)).then(|| {
+            let directory = crate::describing::Directory::of(state, &valid);
+            directory.named(&directory.owner(&author)).to_string()
+        });
+        Some(crate::control::RelayMoved { relay, by, at: mover.core().ts })
+    }
+
     /// The state at `heads`, as the roster derives it: what a root over those
     /// heads commits to.
     ///
@@ -2897,7 +3026,8 @@ impl Node {
         let transport = self.transport.lock().await.clone();
         let revoked = crate::notices::revoked_peers(self).await;
         if let Some(transport) = &transport {
-            transport.update_state(state.clone()).await;
+            // The relay being left as this device follows it (`roster::moves`).
+            transport.update_state(self.followed(state.clone()).await).await;
             transport.tell_revoked(revoked.values().cloned().collect());
         }
         self.refresh_evidence().await;

@@ -276,6 +276,24 @@ impl Paths {
         self.root.join("known_at")
     }
 
+    /// The relay moves this device has seen and the relay it stays on while
+    /// one lasts (`roster::moves`), and who signed the move it is on.
+    ///
+    /// Local, and outside the checkpoint on purpose: whoever can rewrite it
+    /// can already rewrite everything else here on a machine with no TPM, and
+    /// the most it can do is take away the floor this keeps, which a device
+    /// that lost the file also does, counting it again from the next move.
+    #[must_use]
+    pub fn held_move(&self) -> PathBuf {
+        self.root.join("relay-held")
+    }
+
+    /// Who signed the move the relay is on, beside [`Self::held_move`].
+    #[must_use]
+    pub fn relay_moved(&self) -> PathBuf {
+        self.root.join("relay-moved.json")
+    }
+
     /// Creates the directory if it is not there.
     ///
     /// # What this half requires of the place, and what it does not do
@@ -732,6 +750,49 @@ pub fn read_in_neighbours(paths: &Paths) -> BTreeSet<roster::id::DeviceId> {
             text.lines().filter_map(|line| roster::id::DeviceId::from_hex(line.trim())).collect()
         })
         .unwrap_or_default()
+}
+
+/// The relay moves kept beside a network ([`Paths::held_move`]), and who moved
+/// it: nothing held where the files are missing or unreadable.
+#[must_use]
+pub fn read_held_move(
+    paths: &Paths,
+) -> (roster::moves::HeldMove, Option<crate::control::RelayMoved>) {
+    let held = fs::read(paths.held_move())
+        .map(|bytes| roster::moves::HeldMove::decode(&bytes))
+        .unwrap_or_default();
+    let moved =
+        fs::read(paths.relay_moved()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    (held, moved)
+}
+
+/// Keeps the relay moves seen beside a network.
+///
+/// # Errors
+///
+/// When a file cannot be written.
+pub fn write_held_move(
+    paths: &Paths,
+    held: &roster::moves::HeldMove,
+    moved: Option<&crate::control::RelayMoved>,
+) -> Result<()> {
+    let path = paths.held_move();
+    fs::write(&path, held.encode())
+        .map_err(|cause| Error::State { path, cause: cause.to_string() })?;
+    let path = paths.relay_moved();
+    match moved {
+        Some(moved) => {
+            let bytes = serde_json::to_vec(moved)
+                .map_err(|cause| Error::State { path: path.clone(), cause: cause.to_string() })?;
+            fs::write(&path, bytes).map_err(|cause| Error::State { path, cause: cause.to_string() })
+        }
+        None => match fs::remove_file(&path) {
+            Err(cause) if cause.kind() != std::io::ErrorKind::NotFound => {
+                Err(Error::State { path, cause: cause.to_string() })
+            }
+            _ => Ok(()),
+        },
+    }
 }
 
 /// Records the members that chose this device as a neighbour.

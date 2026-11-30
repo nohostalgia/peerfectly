@@ -1545,3 +1545,117 @@ fn voiding_from_another_devices_act_is_refused() {
         Err(roster::roster::VoidingRefused::NotItsAct)
     );
 }
+
+/// The relay every test of a move below starts on, given by the founder.
+fn on_a_relay(history: &mut History) -> roster::types::NetworkParams {
+    history.genesis("g", 1);
+    let on_a = support::params().switching_to("https://a.example:443").expect("a relay");
+    history.founder_op("relay", &["g"], OperationBody::SetNetwork(on_a.clone()));
+    on_a
+}
+
+/// **Moving the network at once is the founder's** (F-24): an admin's move with
+/// no relay being left is without authority, and the network stays where it is.
+#[test]
+fn an_admin_cannot_move_the_relay_at_once() {
+    let mut history = History::new();
+    let on_a = on_a_relay(&mut history);
+    let at_once = on_a.switching_to("https://b.example:443").expect("a move");
+    history.op("at_once", 1, &["relay"], OperationBody::SetNetwork(at_once));
+
+    let dag = history.dag();
+    let (state, verdicts) = derive_with_verdicts(&dag).expect("derives");
+    assert_eq!(
+        verdicts.reason(index(&dag, &history, "at_once")),
+        Some(Invalidity::UnauthorizedAuthor)
+    );
+    assert_eq!(state.params.relay.as_deref(), Some("https://a.example:443"), "still on a");
+}
+
+/// The founder may, and an admin may move with a transition.
+#[test]
+fn the_founder_moves_at_once_and_an_admin_with_a_transition() {
+    let mut history = History::new();
+    let on_a = on_a_relay(&mut history);
+    let moving = on_a.moving_to("https://b.example:443", 1_000).expect("a move");
+    history.op("moving", 1, &["relay"], OperationBody::SetNetwork(moving.clone()));
+    let at_once = moving.switching_to("https://c.example:443").expect("a move");
+    history.founder_op("at_once", &["moving"], OperationBody::SetNetwork(at_once));
+
+    let dag = history.dag();
+    let (state, verdicts) = derive_with_verdicts(&dag).expect("derives");
+    assert_eq!(verdicts.reason(index(&dag, &history, "moving")), None, "an admin's move");
+    assert_eq!(verdicts.reason(index(&dag, &history, "at_once")), None, "the founder's");
+    assert_eq!(state.params.relay.as_deref(), Some("https://c.example:443"));
+    assert_eq!(state.params.leaving, None, "the founder's move leaves nothing");
+}
+
+/// **The relay being left is not an admin's to change on its own**: the
+/// leaves merge one by one, so a second operation clearing it would undo the
+/// first one's transition.
+#[test]
+fn an_admin_cannot_undo_a_transition() {
+    let mut history = History::new();
+    let on_a = on_a_relay(&mut history);
+    let moving = on_a.moving_to("https://b.example:443", 1_000).expect("a move");
+    history.op("moving", 1, &["relay"], OperationBody::SetNetwork(moving.clone()));
+    let mut cleared = moving;
+    cleared.leaving = None;
+    history.op("cleared", 1, &["moving"], OperationBody::SetNetwork(cleared));
+
+    let dag = history.dag();
+    let (state, verdicts) = derive_with_verdicts(&dag).expect("derives");
+    assert_eq!(
+        verdicts.reason(index(&dag, &history, "cleared")),
+        Some(Invalidity::UnauthorizedAuthor)
+    );
+    let leaving = state.params.leaving.expect("the transition stands");
+    assert_eq!(leaving.relay, "https://a.example:443");
+}
+
+/// Nor may an admin name a relay other than the one it replaces as being
+/// left: everyone would spend the transition on that one.
+#[test]
+fn an_admin_cannot_name_another_relay_as_left() {
+    let mut history = History::new();
+    let on_a = on_a_relay(&mut history);
+    let elsewhere = on_a
+        .switching_to("https://b.example:443")
+        .and_then(|params| {
+            params.leaving(roster::types::Leaving {
+                relay: "https://evil.example:443".to_owned(),
+                until: u64::MAX,
+            })
+        })
+        .expect("a move");
+    history.op("elsewhere", 1, &["relay"], OperationBody::SetNetwork(elsewhere));
+
+    let dag = history.dag();
+    let (state, verdicts) = derive_with_verdicts(&dag).expect("derives");
+    assert_eq!(
+        verdicts.reason(index(&dag, &history, "elsewhere")),
+        Some(Invalidity::UnauthorizedAuthor)
+    );
+    assert_eq!(state.params.relay.as_deref(), Some("https://a.example:443"));
+}
+
+/// An admin may give a network its first relay, and may not take the relay
+/// away: a network reached through a relay and then through none is one the
+/// founder reaches only on its own LAN.
+#[test]
+fn an_admin_gives_a_first_relay_and_cannot_remove_one() {
+    let mut history = History::new();
+    history.genesis("g", 1);
+    let first = support::params().switching_to("https://a.example:443").expect("a relay");
+    history.op("first", 1, &["g"], OperationBody::SetNetwork(first));
+    history.op("none", 1, &["first"], OperationBody::SetNetwork(support::params()));
+
+    let dag = history.dag();
+    let (state, verdicts) = derive_with_verdicts(&dag).expect("derives");
+    assert_eq!(verdicts.reason(index(&dag, &history, "first")), None);
+    assert_eq!(
+        verdicts.reason(index(&dag, &history, "none")),
+        Some(Invalidity::UnauthorizedAuthor)
+    );
+    assert_eq!(state.params.relay.as_deref(), Some("https://a.example:443"));
+}

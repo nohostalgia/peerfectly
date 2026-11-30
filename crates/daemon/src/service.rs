@@ -51,6 +51,10 @@ enum Pending {
         relay: String,
         /// Whether everybody moves at once.
         immediately: bool,
+        /// Whether it was asked with the founder's words: the confirmation that
+        /// finishes it is answered as the act it confirms, and moving at once
+        /// is the founder's alone (F-24).
+        as_founder: bool,
         /// Who asked, carried for the reason `Founding` gives.
         for_whom: crate::control::Caller,
     },
@@ -1249,6 +1253,8 @@ impl Service {
         node: &Arc<Node>,
         state: roster::state::RosterState,
     ) -> crate::Result<Arc<dyn transport::Transport>> {
+        // Where to be reached is decided by the move as this device follows it.
+        let state = node.followed(state).await;
         let transport = match node.light_binding() {
             Some((evidence, judge)) => {
                 self.connectivity.start_light(node.identity(), state, evidence, judge).await?
@@ -1534,6 +1540,7 @@ impl Service {
         // may reach infrastructure until the person asks for it.
         node.gateway().attach(device).await;
 
+        let state = node.followed(state).await;
         let plan = RelayPlan::of(&state.params, crate::clock::now_ms());
         match self.start_transport(&node, state).await {
             Ok(transport) => {
@@ -1682,6 +1689,7 @@ impl Service {
         state: roster::state::RosterState,
     ) -> Result<()> {
         let node = Arc::clone(network.node());
+        let state = node.followed(state).await;
         let plan = RelayPlan::of(&state.params, crate::clock::now_ms());
         let transport = self.start_transport(&node, state).await?;
         node.started(transport).await;
@@ -2194,6 +2202,7 @@ impl Service {
             let Some(had) = network.plan.lock().await.clone() else { continue };
             let node = Arc::clone(network.node());
             let Ok(state) = node.state().await else { continue };
+            let state = node.followed(state).await;
             let wanted = RelayPlan::of(&state.params, now);
             if wanted == had {
                 continue;
@@ -2406,6 +2415,7 @@ impl Service {
                 anchors: Vec::new(),
                 relay: None,
                 relay_leaving: None,
+                relay_moved: None,
                 ipv4_block: None,
                 accused: Vec::new(),
                 peers: Vec::new(),
@@ -2447,6 +2457,7 @@ impl Service {
             && network.paths.was_admin().exists()
             && !state.is_admin(&me);
         let revoked_by = Self::revoked_by(network).await;
+        let followed = node.followed(state.clone()).await;
         let shared_names = node
             .shared_names(&state)
             .into_iter()
@@ -2490,13 +2501,16 @@ impl Service {
                 .is_some_and(|record| record.role == roster::types::Role::Admin),
             relay: state.params.relay.clone(),
             ipv4_block: Some(state.params.ipv4_range().to_string()),
-            relay_leaving: state.params.leaving_at(crate::clock::now_ms()).map(|leaving| {
+            // As this device follows the move, which may hold the relay
+            // being left longer than the signer said (`roster::moves`).
+            relay_leaving: followed.params.leaving_at(crate::clock::now_ms()).map(|leaving| {
                 crate::control::RelayLeaving {
                     relay: leaving.relay.clone(),
                     until: crate::clock::operation_time(leaving.until)
                         .unwrap_or(SystemTime::UNIX_EPOCH),
                 }
             }),
+            relay_moved: node.relay_moved(&state.params),
             accused: membership.accused,
             peers,
             peer_count,
@@ -4232,8 +4246,13 @@ impl Service {
         let key = crate::relay::grouped_key(&relay);
         let moving = Some(label.to_string());
         let for_whom = self.asking.lock().await.clone();
-        *self.pending.lock().await =
-            Some(Pending::ChangingRelay { label, relay: relay.clone(), immediately, for_whom });
+        *self.pending.lock().await = Some(Pending::ChangingRelay {
+            label,
+            relay: relay.clone(),
+            immediately,
+            as_founder: as_founder(),
+            for_whom,
+        });
         Outcome::ConfirmingRelay { relay, key, moving }
     }
 
@@ -4256,6 +4275,15 @@ impl Service {
         if let Some(refusal) = self.keys.admin_refusal().filter(|_| !as_founder()) {
             return Outcome::refused(format!(
                 "this network makes this device an admin, and {refusal}. Nothing was signed."
+            ));
+        }
+        // How the founder reaches the network is the founder's to change at
+        // once; an admin moves with a transition, which the roster requires.
+        if immediately && !as_founder() {
+            return Outcome::refused(format!(
+                "moving `{label}` at once, with no transition, is the founder's: run it again with \
+                 the founder's words, `change-relay --now --founder`, or without `--now` to move \
+                 with a transition. Nothing was signed."
             ));
         }
         let node = Arc::clone(network.node());
@@ -7310,8 +7338,10 @@ impl Service {
             Some(Pending::Founding { label, wanted, for_whom }) => {
                 self.finish_founding(label, wanted, &for_whom).await
             }
-            Some(Pending::ChangingRelay { label, relay, immediately, .. }) => {
-                self.finish_changing_relay(&label, &relay, immediately).await
+            Some(Pending::ChangingRelay { label, relay, immediately, as_founder, .. }) => {
+                AS_FOUNDER
+                    .scope(as_founder, self.finish_changing_relay(&label, &relay, immediately))
+                    .await
             }
             None => Outcome::Failed {
                 message: "nothing is waiting to be confirmed".to_owned(),
@@ -16125,16 +16155,66 @@ mod tests {
         assert!(leaving.until > crate::clock::now_ms(), "for a while yet");
     }
 
-    /// An immediate change leaves nothing behind.
+    /// An immediate change is the founder's (F-24), and leaves nothing behind.
     #[tokio::test]
-    async fn an_immediate_change_leaves_nothing_behind() {
+    async fn an_immediate_change_is_the_founders_and_leaves_nothing_behind() {
         let fixture = fixture(None).await;
         fixture.service.handle(change(&at("a.example:443"), false)).await;
-        fixture.service.handle(change(&at("b.example:443"), true)).await;
+        let before = params_of(&fixture).await;
 
+        let refused = fixture.service.handle(change(&at("b.example:443"), true)).await;
+        let Outcome::Failed { message, .. } = refused else { panic!("refused: {refused:?}") };
+        assert!(message.contains("--now --founder"), "the way on is said: {message}");
+        assert_eq!(before, params_of(&fixture).await, "and nothing was signed");
+
+        as_the_founder(&fixture.service, change(&at("b.example:443"), true)).await;
         let params = params_of(&fixture).await;
         assert_eq!(Some(at("b.example:443").as_str()), params.relay.as_deref());
         assert!(params.leaving.is_none(), "nobody waits on the old one");
+    }
+
+    /// **A move an admin dated in the past keeps the old relay a window here**
+    /// (F-24): the transport, the relay plan and the report follow the relay
+    /// this device holds, and who moved it is said.
+    #[tokio::test]
+    async fn a_backdated_move_keeps_the_old_relay_for_a_window() {
+        let fixture = fixture(None).await;
+        fixture.service.handle(change(&at("a.example:443"), false)).await;
+        let node = fixture.service.node().await.expect("a network");
+        let state = node.state().await.expect("derives");
+        // Signed by this device, an admin, with a transition that ended in 1970.
+        let moved = state.params.moving_to(at("evil.example:443"), 1_000).expect("a move");
+        let core = OperationCore::new(
+            crate::clock::signing_time(),
+            roster::types::Algorithm::Ed25519,
+            OperationBody::SetNetwork(moved),
+            node.heads().await,
+            node.identity().signing_key().key_id(),
+            state.network,
+        )
+        .expect("well-formed");
+        let bytes = sign_operation(&core, node.identity().signer()).expect("signs");
+        node.admit_without_activating(&bytes).await.expect("held");
+
+        let signed = node.state().await.expect("derives");
+        assert_eq!(Some(at("evil.example:443").as_str()), signed.params.relay.as_deref());
+        let now = crate::clock::now_ms();
+        assert!(signed.params.leaving_at(now).is_none(), "signed, the transition is over");
+
+        let followed = node.followed(signed.clone()).await;
+        let leaving = followed.params.leaving_at(now).expect("held here");
+        assert_eq!(at("a.example:443"), leaving.relay, "still on the relay it was on");
+        assert!(leaving.until >= now + 6 * 86_400_000, "for about a window from now");
+        assert_eq!(
+            RelayPlan::of(&followed.params, now),
+            RelayPlan { relay: signed.params.relay.clone(), leaving: Some(leaving.clone()) }
+        );
+
+        let moved = node.relay_moved(&signed.params).expect("who moved it");
+        assert_eq!(moved.relay, at("evil.example:443"));
+        assert!(moved.by.is_some(), "an admin, not the founder");
+        let network = fixture.service.all().await.first().map(Arc::clone).expect("the network");
+        assert!(network.paths.held_move().exists(), "kept beside it");
     }
 
     /// The same relay, however spelled, is not a move.
@@ -16179,6 +16259,35 @@ mod tests {
         let expected =
             transport_convesso::relay::written(key.address().as_bytes(), "127.0.0.1:8443", false);
         assert_eq!(Some(expected), params_of(&fixture).await.relay, "the relay it answered with");
+    }
+
+    /// **A move at once to a relay asked of its host is finished as the
+    /// founder's** when it was asked with the founder's words: the confirmation
+    /// carries what the act was.
+    #[tokio::test]
+    async fn the_founders_move_at_once_survives_its_key_confirmation() {
+        let fixture = fixture(None).await;
+        fixture.service.handle(change(&at("a.example:443"), false)).await;
+
+        let port = a_relay_container(10);
+        let asked =
+            as_the_founder(&fixture.service, change(&format!("https://127.0.0.1:{port}"), true))
+                .await;
+        assert!(matches!(asked, Outcome::ConfirmingRelay { .. }), "it asks first: {asked:?}");
+        let words = the_founders_words();
+        let mut done = fixture.service.handle(Command::Confirm).await;
+        while let Outcome::NeedsSignatures(wanted) = done {
+            let signatures = wanted
+                .items
+                .iter()
+                .map(|item| words.signer().sign(&item.message).expect("signs"))
+                .collect();
+            done =
+                fixture.service.handle(Command::Signed { id: wanted.id.clone(), signatures }).await;
+        }
+        assert!(matches!(done, Outcome::Reported(_)), "{done:?}");
+        let params = params_of(&fixture).await;
+        assert!(params.leaving.is_none(), "at once, as the founder asked");
     }
 
     /// Changing a relay is the network's owner's.

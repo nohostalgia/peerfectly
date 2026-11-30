@@ -409,6 +409,18 @@ fn infrastructure(network: &Network) -> String {
         ),
         None => line,
     };
+    // **Said on every device, until the next move** (F-24): a relay an admin
+    // moved the network to sees who talks to whom, and a move nobody announced
+    // is the clearest sign that something is wrong.
+    let line = match &network.relay_moved {
+        Some(moved) => format!(
+            "{line}; moved there by {} {}",
+            moved.by.as_deref().unwrap_or("the founder"),
+            crate::clock::operation_time(moved.at)
+                .map_or_else(String::new, |at| format!("on {}", crate::drawing::when(at)))
+        ),
+        None => line,
+    };
     match &network.ipv4_block {
         Some(block) => format!("{line}; IPv4 block {block}"),
         None => line,
@@ -549,6 +561,7 @@ mod tests {
             anchors: Vec::new(),
             relay: Some("https://relay.example:443".to_owned()),
             relay_leaving: None,
+            relay_moved: None,
             ipv4_block: Some("100.64.0.0/10".to_owned()),
             accused: Vec::new(),
             peers,
@@ -578,6 +591,25 @@ mod tests {
 
         moving.relay_leaving = None;
         assert!(!infrastructure(&moving).contains("old.example"), "nothing, after the end");
+    }
+
+    /// **Who moved the relay is said**, by name, or as the founder.
+    #[test]
+    fn who_moved_the_relay_is_said() {
+        let mut moved = network("casa", Vec::new());
+        moved.relay = Some("https://new.example:443".to_owned());
+        moved.relay_moved = Some(crate::control::RelayMoved {
+            relay: "https://new.example:443".to_owned(),
+            by: Some("pc (185e)".to_owned()),
+            at: 1_758_300_000_000,
+        });
+        let drawn = infrastructure(&moved);
+        assert!(drawn.contains("moved there by pc (185e) on "), "{drawn}");
+
+        if let Some(moved) = moved.relay_moved.as_mut() {
+            moved.by = None;
+        }
+        assert!(infrastructure(&moved).contains("moved there by the founder"));
     }
 
     /// **A name two devices answer to is said in `status`, with both and the

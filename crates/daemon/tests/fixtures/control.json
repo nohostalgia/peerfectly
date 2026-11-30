@@ -489,6 +489,11 @@
                 "secs_since_epoch": 1758300000
               }
             },
+            "relay_moved": {
+              "at": 1758200000000,
+              "by": "pc",
+              "relay": "https://relay.example:443"
+            },
             "revoked_count": 1,
             "standing": "Current",
             "tunnel": "Up"
@@ -567,6 +572,7 @@
             "reachable_count": 0,
             "relay": null,
             "relay_leaving": null,
+            "relay_moved": null,
             "revoked_by": "laptop [0a1b-2c3d-4e5f-6a7b]",
             "revoked_count": 0,
             "shared_names": [

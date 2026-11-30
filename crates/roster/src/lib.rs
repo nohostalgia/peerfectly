@@ -175,6 +175,7 @@ pub mod member;
 pub mod members;
 pub mod membership;
 pub mod merkle;
+pub mod moves;
 pub mod parameters;
 pub mod params;
 pub mod roster;

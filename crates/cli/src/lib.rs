@@ -1654,6 +1654,16 @@ impl Cli<'_> {
         use daemon::control::{Command, Outcome};
 
         if let Command::ChangeRelay { immediately: true, .. } = &command {
+            // The founder's alone (F-24): said before anything is asked, rather
+            // than after a person has agreed to something the daemon refuses.
+            if !AS_FOUNDER.load(std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "moving at once, with no transition, is the founder's: run it again with the \
+                     founder's words (`--now --founder`), or without `--now` to move with a \
+                     transition, which is how an admin moves a relay. Nothing was signed."
+                );
+                return ExitCode::FAILURE;
+            }
             println!();
             println!("Moving at once, with no transition.");
             println!();

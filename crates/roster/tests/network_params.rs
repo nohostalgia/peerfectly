@@ -36,6 +36,12 @@ fn params_with_relay(relay: &str) -> NetworkParams {
     .expect("well-formed parameters")
 }
 
+/// Parameters an admin moves the relay with: from `from` to `to`, leaving
+/// `from` for a transition, as only the founder may move without one (F-24).
+fn moved(from: &str, to: &str) -> NetworkParams {
+    params_with_relay(from).moving_to(to, 1_000).expect("a move")
+}
+
 /// A history founded with a relay, plus a member to watch across changes.
 fn founded_with_relay() -> History {
     let mut history = History::new();
@@ -184,7 +190,7 @@ fn set_network_changes_the_relay() {
         "move",
         1,
         &["add2"],
-        OperationBody::SetNetwork(params_with_relay("https://relay2.example.com:4433")),
+        OperationBody::SetNetwork(moved(RELAY, "https://relay2.example.com:4433")),
     );
 
     let state = loaded(&history).state().expect("derives");
@@ -201,7 +207,7 @@ fn changing_the_relay_does_not_change_who_belongs() {
         "move",
         1,
         &["add2"],
-        OperationBody::SetNetwork(params_with_relay("https://elsewhere.example")),
+        OperationBody::SetNetwork(moved(RELAY, "https://elsewhere.example")),
     );
     let after = loaded(&history).state().expect("derives");
 
@@ -220,7 +226,7 @@ fn a_device_added_after_a_relay_change_is_still_a_member() {
         "move",
         1,
         &["add2"],
-        OperationBody::SetNetwork(params_with_relay("https://elsewhere.example")),
+        OperationBody::SetNetwork(moved(RELAY, "https://elsewhere.example")),
     );
     history.op("add3", 1, &["move"], OperationBody::AddDevice(device(3, "laptop", Role::Member)));
 
@@ -245,13 +251,13 @@ fn two_concurrent_relay_changes_settle_deterministically() {
         "left",
         1,
         &["add9"],
-        OperationBody::SetNetwork(params_with_relay("https://left.example")),
+        OperationBody::SetNetwork(moved(RELAY, "https://left.example")),
     );
     history.op(
         "right",
         9,
         &["add9"],
-        OperationBody::SetNetwork(params_with_relay("https://right.example")),
+        OperationBody::SetNetwork(moved(RELAY, "https://right.example")),
     );
 
     let forward = loaded(&history).state().expect("derives");
@@ -464,7 +470,7 @@ fn a_parameter_carried_unchanged_is_not_set() {
         "moved",
         1,
         &["admin2"],
-        OperationBody::SetNetwork(params_with_relay("https://other.example.com:4433")),
+        OperationBody::SetNetwork(moved(RELAY, "https://other.example.com:4433")),
     );
     let mut anchors = params_with_relay(RELAY);
     anchors.anchors = vec![device_id(1)];
@@ -532,15 +538,13 @@ fn a_chain_of_parameter_changes_derives_quickly() {
     let mut history = History::new();
     history.genesis("g", 1);
     let mut parent = "g".to_owned();
+    let mut current = params();
     for index in 0..200_u32 {
         let label = format!("set{index}");
         let relay = format!("https://relay{index}.example.com:4433");
-        history.op(
-            &label,
-            1,
-            &[parent.as_str()],
-            OperationBody::SetNetwork(params_with_relay(&relay)),
-        );
+        // Each a move an admin may sign: the first relay, then transitions.
+        current = current.moving_to(relay, 1_000).expect("a move");
+        history.op(&label, 1, &[parent.as_str()], OperationBody::SetNetwork(current.clone()));
         parent = label;
     }
     let started = std::time::Instant::now();
@@ -548,6 +552,7 @@ fn a_chain_of_parameter_changes_derives_quickly() {
     for entry in history.entries() {
         let _ = roster.offer_bytes(&entry.bytes);
     }
-    let _ = roster::state::derive(roster.dag()).unwrap();
+    let state = roster::state::derive(roster.dag()).unwrap();
+    assert_eq!(state.params.relay.as_deref(), Some("https://relay199.example.com:4433"));
     assert!(started.elapsed() < std::time::Duration::from_secs(10), "took {:?}", started.elapsed());
 }
