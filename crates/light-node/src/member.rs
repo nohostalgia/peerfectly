@@ -12,7 +12,9 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
 use roster::id::DeviceId;
+use roster::leaf::Group;
 use roster::member::LightMember;
+use roster::policy::Allowance;
 use roster::types::{Algorithm, KeyPurpose};
 use transport_wire::frame::{Limits, Reason};
 
@@ -104,20 +106,42 @@ pub struct Member<K: Keys> {
     sessions: Sessions<K>,
     /// The tunnel's rule, over the state the member knows.
     tunnel: Option<tunnel::Tunnel>,
+    /// The access policy, applied to what peers open towards this board, and
+    /// the few connections it follows to cut what a narrowed policy refuses
+    /// (`access-control`).
+    gate: tunnel::gate::Gate,
     resting: BTreeMap<DeviceId, Rest>,
     out: VecDeque<Action<K::Peer>>,
 }
 
 impl<K: Keys> Member<K> {
     /// A member running on `member`, telling peers apart by `keys`, taking
-    /// `own`.
+    /// `own`, keeping its policy leaves in memory.
     #[must_use]
     pub fn new(member: LightMember, keys: K, own: Limits) -> Self {
+        Self::with_store(
+            member,
+            alloc::boxed::Box::new(roster::policy::MemoryStore::new(roster::policy::COMPUTER_ROOM)),
+            keys,
+            own,
+        )
+    }
+
+    /// A member running on `member`, keeping its policy leaves in `store`
+    /// (`access-control` D16): a board's flash partition.
+    #[must_use]
+    pub fn with_store(
+        member: LightMember,
+        store: alloc::boxed::Box<dyn roster::policy::PolicyStore + Send>,
+        keys: K,
+        own: Limits,
+    ) -> Self {
         let shown = member.shown();
         let mut built = Self {
-            engine: Engine::new(member),
+            engine: Engine::with_store(member, store),
             sessions: Sessions::new(keys, own, shown),
             tunnel: None,
+            gate: tunnel::gate::Gate::new(tunnel::gate::Mode::Board),
             resting: BTreeMap::new(),
             out: VecDeque::new(),
         };
@@ -134,6 +158,82 @@ impl<K: Keys> Member<K> {
             tunnel::Tunnel::new(prefix, member.device())
                 .with_holdings(tunnel::Ipv4Holdings::of_state(&state))
         });
+        self.follow_policy();
+    }
+
+    /// What each peer the member knows may open towards it, from the leaves
+    /// of its own groups it holds; everything with no policy, nothing while it
+    /// holds no leaves for the policy's root.
+    ///
+    /// Each allowance is a walk of the store, so one is computed for each set
+    /// of groups, not for each peer: peers in the same groups are allowed the
+    /// same (`access-control` 8.4).
+    fn follow_policy(&mut self) {
+        if self.engine.member().params().policy.is_none() {
+            self.gate.set_no_policy();
+            return;
+        }
+        let state = self.engine.member().state();
+        let own = self.engine.member().device();
+        let mut peers: Vec<(DeviceId, Vec<Group>)> = state
+            .devices
+            .iter()
+            .filter(|(device, _)| *device != own)
+            .map(|(device, leaf)| (device, leaf.judged_groups()))
+            .collect();
+        // A peer with a session the member does not otherwise know: its
+        // groups from the leaf it was believed by as the session opened.
+        let open: Vec<DeviceId> = self.sessions.devices().collect();
+        for device in open {
+            if !state.devices.contains_key(&device) {
+                peers.push((device, self.sessions.groups_of(&device).unwrap_or_default()));
+            }
+        }
+        let engine = &mut self.engine;
+        let allowed = once_per_groups(peers, |groups| engine.allowance_for(groups));
+        let mut cuts = Vec::new();
+        for (device, allowance) in allowed {
+            cuts.extend(self.gate.set_allowance(device, allowance));
+        }
+        self.cut(cuts);
+    }
+
+    /// What `device` may open towards the member, as its session opens: the
+    /// others' allowances stand, and are not computed again.
+    fn follow_policy_of(&mut self, device: DeviceId) {
+        if self.engine.member().params().policy.is_none() {
+            self.gate.set_no_policy();
+            return;
+        }
+        let groups = match self.engine.member().state().devices.get(&device) {
+            Some(leaf) => leaf.judged_groups(),
+            None => self.sessions.groups_of(&device).unwrap_or_default(),
+        };
+        let allowance = self.engine.allowance_for(&groups);
+        let cuts = self.gate.set_allowance(device, allowance);
+        self.cut(cuts);
+    }
+
+    /// Resets at both ends what a narrowed policy refuses: this board's end
+    /// handed to its stack as if the peer had sent it.
+    fn cut(&mut self, cuts: Vec<tunnel::gate::Cut>) {
+        for cut in cuts {
+            if let Some(id) = self.sessions.with(&cut.peer) {
+                let _sent = self.sessions.send_packet(id, &cut.to_peer);
+            }
+            self.out.push_back(Action::Packet(cut.to_host));
+        }
+    }
+
+    /// What became of the last root pushed, once (`engine::Engine::take_heard`).
+    pub fn take_heard(&mut self) -> Option<alloc::string::String> {
+        self.engine.take_heard()
+    }
+
+    /// What `device` may open towards this board now.
+    #[must_use]
+    pub fn allowance_of(&self, device: &DeviceId) -> roster::policy::Allowance {
+        self.gate.allowance(device).clone()
     }
 
     /// This device's overlay addresses, where the member knows its network's.
@@ -179,6 +279,9 @@ impl<K: Keys> Member<K> {
             return false;
         };
         if let Some(id) = self.sessions.with(&device) {
+            // Shown to the gate as it leaves: what this board opens, and how
+            // far each connection has gone.
+            self.gate.outbound(device, packet, now);
             let sent = self.sessions.send_packet(id, packet);
             self.drive(now);
             return sent;
@@ -357,16 +460,29 @@ impl<K: Keys> Member<K> {
             Output::Packet { device, bytes, .. } => {
                 // Its source must be the session's, its destination this
                 // device: anything else a peer lied about, or misdirected.
-                if self
+                if !self
                     .tunnel
                     .as_ref()
                     .is_some_and(|tunnel| tunnel.inbound(device, &bytes).is_accepted())
                 {
-                    self.out.push_back(Action::Packet(bytes));
+                    return;
+                }
+                // Then the access policy: an opening it refuses is answered on
+                // the session it came on, and reaches the stack by no path.
+                match self.gate.inbound(device, &bytes, now) {
+                    tunnel::gate::Verdict::Pass => self.out.push_back(Action::Packet(bytes)),
+                    tunnel::gate::Verdict::Drop => {}
+                    tunnel::gate::Verdict::Refuse(answer) => {
+                        if let Some(id) = self.sessions.with(&device) {
+                            let _sent = self.sessions.send_packet(id, &answer);
+                        }
+                    }
                 }
             }
             Output::Opened { device, .. } => {
                 self.resting.remove(&device);
+                // What it may open, before any packet of it arrives.
+                self.follow_policy_of(device);
                 // What was asked of it over an earlier session is asked again
                 // over this one, now: a peer opening a new session closes the
                 // one before here, and what went over that one is not answered.
@@ -386,6 +502,7 @@ impl<K: Keys> Member<K> {
                     self.engine.session_opened(device, now);
                 } else {
                     self.engine.session_closed(&device);
+                    self.gate.forget(&device);
                 }
             }
             Output::DialFailed { key, failure } => {
@@ -463,9 +580,69 @@ impl<K: Keys> Member<K> {
     }
 }
 
+/// Each peer's allowance, `compute` called once for each set of groups among
+/// them: peers in the same groups are allowed the same.
+fn once_per_groups(
+    peers: Vec<(DeviceId, Vec<Group>)>,
+    mut compute: impl FnMut(&[Group]) -> Allowance,
+) -> Vec<(DeviceId, Allowance)> {
+    let mut computed: Vec<(Vec<Group>, Allowance)> = Vec::new();
+    let mut allowed = Vec::with_capacity(peers.len());
+    for (device, groups) in peers {
+        let allowance = match computed.iter().find(|(known, _)| *known == groups) {
+            Some((_, allowance)) => allowance.clone(),
+            None => {
+                let allowance = compute(&groups);
+                computed.push((groups, allowance.clone()));
+                allowance
+            }
+        };
+        allowed.push((device, allowance));
+    }
+    allowed
+}
+
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    reason = "a test reports failure by panicking"
+)]
 mod tests {
-    use super::{FIRST_REST_MS, LONGEST_REST_MS, Rest};
+    use super::{FIRST_REST_MS, LONGEST_REST_MS, Rest, once_per_groups};
+    use roster::id::DeviceId;
+    use roster::leaf::Group;
+    use roster::policy::Allowance;
+
+    #[test]
+    fn an_allowance_is_computed_once_for_each_set_of_groups() {
+        let groups = |names: &[&str]| -> alloc::vec::Vec<Group> {
+            names.iter().map(|name| Group::new(*name).unwrap()).collect()
+        };
+        let peers = alloc::vec![
+            (DeviceId::from_bytes([1; 32]), groups(&["role:pc", "site:a"])),
+            (DeviceId::from_bytes([2; 32]), groups(&["role:phone"])),
+            (DeviceId::from_bytes([3; 32]), groups(&["role:pc", "site:a"])),
+            (DeviceId::from_bytes([4; 32]), groups(&[])),
+            (DeviceId::from_bytes([5; 32]), groups(&["role:pc", "site:a"])),
+        ];
+        let mut asked = alloc::vec::Vec::new();
+        let allowed = once_per_groups(peers.clone(), |set| {
+            asked.push(set.to_vec());
+            // Each set its own port, to tell which a peer was given.
+            let port = 1_000 + u16::try_from(asked.len()).unwrap();
+            Allowance { all: false, any: true, tcp: alloc::vec![(port, port)], udp: alloc::vec![] }
+        });
+        assert_eq!(asked, alloc::vec![peers[0].1.clone(), peers[1].1.clone(), peers[3].1.clone()]);
+        let ports: alloc::vec::Vec<(DeviceId, u16)> =
+            allowed.iter().map(|(device, allowance)| (*device, allowance.tcp[0].0)).collect();
+        let expected: alloc::vec::Vec<(DeviceId, u16)> = peers
+            .iter()
+            .map(|(device, _)| *device)
+            .zip([1_001, 1_002, 1_001, 1_003, 1_001])
+            .collect();
+        assert_eq!(ports, expected);
+    }
 
     #[test]
     fn a_member_not_reached_is_called_again_within_a_minute_however_long_it_was_away() {

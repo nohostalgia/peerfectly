@@ -49,6 +49,7 @@ extern crate alloc;
 
 pub mod address;
 pub mod device;
+pub mod gate;
 pub mod holdings;
 pub mod limits;
 #[cfg(feature = "std")]

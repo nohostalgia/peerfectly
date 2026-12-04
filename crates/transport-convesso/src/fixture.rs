@@ -148,6 +148,15 @@ pub struct Network {
 impl Network {
     /// Founds a network whose parameters name `relay`.
     pub fn found(relay: Option<&str>) -> Self {
+        Self::found_with(relay, &|_, _| Vec::new())
+    }
+
+    /// The same, with the acts `more` names for the joiner and the third
+    /// device signed by the founder after their admissions, before the root.
+    pub fn found_with(
+        relay: Option<&str>,
+        more: &dyn Fn(&NodeIdentity, &NodeIdentity) -> Vec<OperationBody>,
+    ) -> Self {
         let founder = Arc::new(NodeIdentity::generate().expect("generates"));
         let joiner = Arc::new(NodeIdentity::generate().expect("generates"));
         let third = Arc::new(NodeIdentity::generate().expect("generates"));
@@ -205,6 +214,19 @@ impl Network {
         assert!(node.offer_bytes(&genesis_bytes).is_accepted());
         assert!(node.offer_bytes(&add_bytes).is_accepted());
         assert!(node.offer_bytes(&third_bytes).is_accepted());
+        for (at, body) in (4_u64..).zip(more(&joiner, &third)) {
+            let core = OperationCore::new(
+                at,
+                founder.signing_key().algorithm(),
+                body,
+                node.heads(),
+                founder.signing_key().key_id(),
+                network,
+            )
+            .expect("well-formed");
+            let bytes = sign_operation(&core, founder.signer()).expect("signs");
+            assert!(node.offer_bytes(&bytes).is_accepted(), "the fixture's acts are valid");
+        }
         let state = node.state().expect("derives");
 
         let heads = node.heads();

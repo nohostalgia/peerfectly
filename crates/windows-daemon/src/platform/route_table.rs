@@ -376,7 +376,8 @@ pub fn assign_address(interface: Interface, address: IpAddr) -> Result<()> {
         Some(false) => Err(Error::BringUp {
             step: Step::CreatingAdapter,
             cause: format!(
-                "the adapter answered {first}, then {second}, for the address {address}, and holds                  it in no table"
+                "the adapter answered {first}, then {second}, for the address {address}, and holds \
+                 it in no table"
             ),
             left: Vec::new(),
         }),

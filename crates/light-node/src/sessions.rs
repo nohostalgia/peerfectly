@@ -251,6 +251,17 @@ impl<K: Keys> Sessions<K> {
         self.open.values().map(|open| open.device)
     }
 
+    /// The groups the peer of a session with `device` carries, from the leaf
+    /// it was believed by as the session opened.
+    #[must_use]
+    pub fn groups_of(&self, device: &DeviceId) -> Option<Vec<roster::leaf::Group>> {
+        self.open.values().filter(|open| open.device == *device).find_map(|open| {
+            roster::membership::Shown::from_bytes(&open.evidence)
+                .ok()
+                .map(|shown| shown.leaf.judged_groups())
+        })
+    }
+
     /// A session with `device`, if one is open.
     #[must_use]
     pub fn with(&self, device: &DeviceId) -> Option<SessionId> {

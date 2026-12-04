@@ -710,9 +710,10 @@ impl Node {
             Log::at(paths.roster()),
             crate::schedule::Schedule::provisional(),
         );
-        node.set_light(Some(Arc::new(std::sync::Mutex::new(light_node::engine::Engine::new(
-            member,
-        )))));
+        let store = crate::policy_store::FileStore::open(&paths.light_policy(), &member);
+        node.set_light(Some(Arc::new(std::sync::Mutex::new(
+            light_node::engine::Engine::with_store(member, Box::new(store)),
+        ))));
         Ok(Some(Arc::new(node)))
     }
 
@@ -1117,9 +1118,10 @@ impl Node {
                 let _removed = std::fs::remove_file(kept);
             }
         }
-        self.set_light(Some(Arc::new(std::sync::Mutex::new(light_node::engine::Engine::new(
-            member,
-        )))));
+        let store = crate::policy_store::FileStore::open(&paths.light_policy(), &member);
+        self.set_light(Some(Arc::new(std::sync::Mutex::new(
+            light_node::engine::Engine::with_store(member, Box::new(store)),
+        ))));
         self.switched.store(true, std::sync::atomic::Ordering::SeqCst);
         true
     }
@@ -1159,6 +1161,7 @@ impl Node {
         }
         if let Some(paths) = self.paths() {
             let _removed = std::fs::remove_file(paths.light());
+            let _removed = std::fs::remove_file(paths.light_policy());
         }
         self.set_light(None);
         self.switched.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1303,6 +1306,9 @@ impl Node {
             });
         }
         let syncer = self.syncer.lock().await;
+        if let crate::lookup::Query::Policy { root, group, from } = query {
+            return crate::lookup::policy_piece(syncer.roster(), root, group, *from);
+        }
         if let crate::lookup::Query::RootsAfter(since) = query {
             // Within what every peer takes: a microcontroller asks this too.
             return crate::lookup::encode_roots_within(
@@ -2174,10 +2180,11 @@ impl Node {
     pub(crate) async fn attest_now(&self) {
         let signed = {
             let syncer = self.syncer.lock().await;
-            if !crate::snapshots::owed(syncer.roster(), &self.identity) {
+            let roster = syncer.roster();
+            if !crate::snapshots::owed(roster, &self.identity) {
                 return;
             }
-            crate::snapshots::sign_over_heads(syncer.roster(), &self.identity)
+            crate::snapshots::sign_over_heads(roster, &self.identity)
         };
         let bytes = match signed {
             Ok(bytes) => bytes,
@@ -2204,6 +2211,14 @@ impl Node {
 
         let message = roster_sync::message::Message::Snapshot(bytes);
         let peers: Vec<DeviceId> = self.sessions.lock().await.keys().copied().collect();
+        if let Some(held) = self.syncer.lock().await.roster().snapshot() {
+            // A root is 32 bytes: its first four name it in the log.
+            let root: String =
+                held.body().root.iter().take(4).map(|byte| format!("{byte:02x}")).collect();
+            // Which root, and to how many: a light member left on an old root
+            // is then told apart from one never sent it (`access-control` 12.8).
+            tracing::info!(network = %self.called, root, sessions = peers.len(), "root signed");
+        }
         for peer in peers {
             self.send_roster(peer, message.clone()).await;
         }
@@ -2375,6 +2390,12 @@ impl Node {
     ) -> Option<Arc<dyn Session>> {
         let session: Arc<dyn Session> = Arc::from(session);
         let peer = session.peer();
+        // What the peer may open towards this device, before any packet of its
+        // can arrive on the session.
+        if let Ok(state) = self.state().await {
+            let cuts = self.allow(&state, peer);
+            self.deliver_cuts(cuts).await;
+        }
 
         let replaced = {
             let mut sessions = self.sessions.lock().await;
@@ -3070,6 +3091,7 @@ impl Node {
             self.tell_lost_offsets(previous, &state).await;
         }
         self.follow_shared_names(&state);
+        self.enforce_policy(&state).await;
 
         self.forget_departed(&state).await;
         self.reconsider_carrying().await;
@@ -3194,6 +3216,7 @@ impl Node {
             engine.session_closed(peer);
         }
         self.router.lock().await.closed(peer);
+        self.gateway.forget(peer);
         self.sessions.lock().await.remove(peer);
         if let Ok(mut openings) = self.openings.lock() {
             openings.remove(peer);
@@ -3423,6 +3446,68 @@ impl Node {
         self.enforce_roster().await;
     }
 
+    /// What `peer` may open towards this device, from the policy leaves
+    /// governing this device — its groups' and `*`'s — and the groups `state`
+    /// judges the peer by, `admin` for an admin (`access-control`). Handed to the gateway; returns the connections it
+    /// no longer allows.
+    ///
+    /// A network without a policy allows everything. One whose leaves this
+    /// device does not hold allows nothing: a light member waits for its own
+    /// leaves rather than guess.
+    fn allow(&self, state: &RosterState, peer: DeviceId) -> Vec<tunnel::gate::Cut> {
+        let Some(policy) = &state.params.policy else {
+            self.gateway.no_policy();
+            return Vec::new();
+        };
+        let own = state.judged_groups(&self.identity.device_id());
+        let theirs = state.judged_groups(&peer);
+        // A light member holds its own leaves apart, compact, in its store;
+        // a full member's state holds them all.
+        let allowance = match self.light() {
+            Some(light) => light.lock().map_or_else(
+                |_| roster::policy::Allowance::default(),
+                |mut light| light.allowance_for(&theirs),
+            ),
+            None => roster::policy::Allowance::compile(
+                roster::policy::governing(&own).iter().filter_map(|group| policy.leaf(group)),
+                &theirs,
+                &own,
+            ),
+        };
+        self.gateway.allow(peer, allowance)
+    }
+
+    /// What `peer` may open towards this device, as the gateway holds it now.
+    #[must_use]
+    pub fn allowance_of(&self, peer: &DeviceId) -> roster::policy::Allowance {
+        self.gateway.allowance(peer)
+    }
+
+    /// Applies the policy `state` holds to every session: what each peer may
+    /// open, and a reset at both ends of every connection that no longer may.
+    async fn enforce_policy(&self, state: &RosterState) {
+        if state.params.policy.is_none() {
+            self.gateway.no_policy();
+            return;
+        }
+        let peers: Vec<DeviceId> = self.sessions.lock().await.keys().copied().collect();
+        let mut cuts = Vec::new();
+        for peer in peers {
+            cuts.extend(self.allow(state, peer));
+        }
+        self.deliver_cuts(cuts).await;
+    }
+
+    /// Resets both ends of each connection a narrowed policy cut.
+    async fn deliver_cuts(&self, cuts: Vec<tunnel::gate::Cut>) {
+        for cut in cuts {
+            if let Err(cause) = self.gateway.cut(&cut).await {
+                self.record(Severity::Event, "tunnel", cause).await;
+            }
+            self.send_packet_to(cut.peer, &cut.to_peer).await;
+        }
+    }
+
     /// A packet from a peer, as the session's packet channel delivered it.
     pub async fn received_packet(&self, peer: DeviceId, body: &[u8]) {
         self.active(peer);
@@ -3431,7 +3516,14 @@ impl Node {
             return;
         }
         match self.gateway.inbound(peer, body).await {
-            Ok(verdict) => {
+            Ok(arrival) => {
+                // The access policy refused an opening: answered on the same
+                // session, and not recorded, since a policy refusing is the
+                // policy working. The gate bounds how often it answers.
+                if let Some(answer) = &arrival.answer {
+                    self.send_packet_to(peer, answer).await;
+                }
+                let verdict = arrival.verdict;
                 if !verdict.is_accepted() {
                     // Reported, always. A rule that fires silently is a rule
                     // nobody can trust, and a member spoofing addresses is the

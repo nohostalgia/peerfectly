@@ -25,8 +25,13 @@ use crate::parameters::Parameter;
 use crate::state::RosterState;
 use crate::types::NetworkParams;
 
-/// Canonical key order of a state piece.
-pub const STATE_PIECE_SCHEMA: &[&str] = &["devices", "parameters"];
+/// Canonical key order of a state piece. `policies` is left out where the
+/// piece carries no policy leaf, so a state without a policy travels exactly as
+/// it did before policies existed.
+pub const STATE_PIECE_SCHEMA: &[&str] = &["devices", "policies", "parameters"];
+
+/// The keys of a state piece that may be absent.
+const STATE_PIECE_OPTIONAL: &[&str] = &["policies"];
 
 /// Canonical key order of one parameter in a piece.
 pub const PIECE_PARAMETER_SCHEMA: &[&str] = &["name", "value"];
@@ -35,15 +40,25 @@ pub const PIECE_PARAMETER_SCHEMA: &[&str] = &["name", "value"];
 /// bytes each.
 ///
 /// The parameters travel in the first piece; the devices fill it and the
-/// pieces after it, in the order of their ids.
+/// pieces after it, in the order of their ids, then the policy's leaves, in the
+/// order of their groups. The parameters carry the policy's root, which the
+/// leaves must make.
 #[must_use]
 pub fn pieces_of(state: &RosterState) -> Vec<Vec<u8>> {
     let parameters: Vec<(&'static str, Vec<u8>)> =
         state.params.leaves().iter().map(|leaf| (leaf.name(), leaf.value_bytes())).collect();
-    let leaves: Vec<Vec<u8>> = state.devices.values().map(|leaf| leaf.to_bytes()).collect();
+    let mut leaves: Vec<Item> =
+        state.devices.values().map(|leaf| Item::Device(leaf.to_bytes())).collect();
+    if let Some(policy_leaves) = state.params.policy.as_ref().and_then(|policy| policy.leaves()) {
+        leaves.extend(
+            policy_leaves
+                .iter()
+                .map(|(group, leaf)| Item::Policy(crate::policy::item_bytes(group, leaf))),
+        );
+    }
 
     let mut out = Vec::new();
-    let mut current: Vec<Vec<u8>> = Vec::new();
+    let mut current: Vec<Item> = Vec::new();
     let mut current_size = 0_usize;
     let mut first = true;
     let budget = limits::MAX_STATE_PIECE_SIZE.saturating_sub(PIECE_OVERHEAD);
@@ -52,7 +67,7 @@ pub fn pieces_of(state: &RosterState) -> Vec<Vec<u8>> {
         .map(|(name, value)| name.len().saturating_add(value.len()).saturating_add(16))
         .sum();
 
-    let flush = |current: &mut Vec<Vec<u8>>, first: &mut bool, out: &mut Vec<Vec<u8>>| {
+    let flush = |current: &mut Vec<Item>, first: &mut bool, out: &mut Vec<Vec<u8>>| {
         let carried: &[(&'static str, Vec<u8>)] = if *first { &parameters } else { &[] };
         out.push(encode_piece(current, carried));
         current.clear();
@@ -61,7 +76,7 @@ pub fn pieces_of(state: &RosterState) -> Vec<Vec<u8>> {
 
     for leaf in leaves {
         let room = if first { budget.saturating_sub(parameters_size) } else { budget };
-        let size = leaf.len().saturating_add(5);
+        let size = leaf.bytes().len().saturating_add(5);
         if !current.is_empty() && current_size.saturating_add(size) > room {
             flush(&mut current, &mut first, &mut out);
             current_size = 0;
@@ -78,12 +93,46 @@ pub fn pieces_of(state: &RosterState) -> Vec<Vec<u8>> {
 /// Room kept in each piece for its framing.
 const PIECE_OVERHEAD: usize = 64;
 
-fn encode_piece(devices: &[Vec<u8>], parameters: &[(&'static str, Vec<u8>)]) -> Vec<u8> {
+/// One leaf a piece carries: a device's or the policy's.
+enum Item {
+    Device(Vec<u8>),
+    Policy(Vec<u8>),
+}
+
+impl Item {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Device(bytes) | Self::Policy(bytes) => bytes,
+        }
+    }
+}
+
+fn encode_piece(items: &[Item], parameters: &[(&'static str, Vec<u8>)]) -> Vec<u8> {
+    let devices: Vec<&[u8]> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Device(bytes) => Some(bytes.as_slice()),
+            Item::Policy(_) => None,
+        })
+        .collect();
+    let policies: Vec<&[u8]> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Policy(bytes) => Some(bytes.as_slice()),
+            Item::Device(_) => None,
+        })
+        .collect();
     let mut writer = Writer::new();
-    writer.map(2);
+    writer.map(if policies.is_empty() { 2 } else { 3 });
     writer.key("devices").array(devices.len() as u64);
     for leaf in devices {
         writer.bytes(leaf);
+    }
+    if !policies.is_empty() {
+        writer.key("policies").array(policies.len() as u64);
+        for item in policies {
+            writer.bytes(item);
+        }
     }
     writer.key("parameters").array(parameters.len() as u64);
     for (name, value) in parameters {
@@ -106,6 +155,8 @@ pub struct StateAssembler {
     devices: BTreeMap<crate::id::DeviceId, DeviceLeaf>,
     /// The parameter leaves so far.
     parameters: Vec<Parameter>,
+    /// The policy's leaves so far, by group.
+    policies: BTreeMap<crate::leaf::Group, crate::policy::PolicyLeaf>,
     /// How many devices at most to accept: what the asker expects, bounding
     /// what a lying sender can make it hold.
     most: usize,
@@ -116,7 +167,14 @@ impl StateAssembler {
     /// `most` devices.
     #[must_use]
     pub const fn new(network: NetworkId, root: Hash, most: usize) -> Self {
-        Self { network, root, devices: BTreeMap::new(), parameters: Vec::new(), most }
+        Self {
+            network,
+            root,
+            devices: BTreeMap::new(),
+            parameters: Vec::new(),
+            policies: BTreeMap::new(),
+            most,
+        }
     }
 
     /// Takes one piece.
@@ -131,7 +189,7 @@ impl StateAssembler {
             return Err(Error::LimitExceeded("state piece size"));
         }
         let mut reader = Reader::new(piece);
-        let mut map = reader.map(STATE_PIECE_SCHEMA)?;
+        let mut map = reader.map_with_optional(STATE_PIECE_SCHEMA, STATE_PIECE_OPTIONAL)?;
         let devices = map.key("devices")?;
         let count = devices.array(limits::MAX_STATE_PIECE_SIZE, "state piece devices")?;
         for _ in 0..count {
@@ -143,6 +201,20 @@ impl StateAssembler {
             }
             if self.devices.insert(leaf.record.id, leaf).is_some() {
                 return Err(Error::DuplicateKey);
+            }
+        }
+        if let Some(policies) = map.optional_key("policies")? {
+            let count = policies.array(limits::MAX_STATE_PIECE_SIZE, "state piece policies")?;
+            for _ in 0..count {
+                let (group, leaf) = crate::policy::item_from_bytes(
+                    policies.bytes(limits::MAX_STATE_PIECE_SIZE, "policy leaf size")?,
+                )?;
+                if self.policies.len() >= limits::MAX_POLICY_LEAVES {
+                    return Err(Error::LimitExceeded("policy leaves"));
+                }
+                if self.policies.insert(group, leaf).is_some() {
+                    return Err(Error::DuplicateKey);
+                }
             }
         }
         let parameters = map.key("parameters")?;
@@ -170,7 +242,15 @@ impl StateAssembler {
     ///
     /// When the parameters are incomplete, or the leaves make another root.
     pub fn finish(self) -> Result<RosterState> {
-        let params = NetworkParams::from_leaves(self.parameters)?;
+        let mut params = NetworkParams::from_leaves(self.parameters)?;
+        // The parameters name the policy by its root; the leaves must make it.
+        let policy = crate::policy::Policy::of(self.policies);
+        if policy.as_ref().map(crate::policy::Policy::root)
+            != params.policy.as_ref().map(crate::policy::Policy::root)
+        {
+            return Err(Error::SnapshotStateMismatch);
+        }
+        params.policy = policy;
         let mut state = RosterState::empty(self.network, params);
         state.devices = self.devices.into_values().collect();
         if state.root() != self.root {

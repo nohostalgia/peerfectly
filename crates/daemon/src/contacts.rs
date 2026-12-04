@@ -274,6 +274,7 @@ mod tests {
             ("connectivity.rs", include_str!("connectivity.rs")),
             ("demoting.rs", include_str!("demoting.rs")),
             ("notices.rs", include_str!("notices.rs")),
+            ("policing.rs", include_str!("policing.rs")),
             ("recovering.rs", include_str!("recovering.rs")),
             ("discovery.rs", include_str!("discovery.rs")),
             ("drawing.rs", include_str!("drawing.rs")),
@@ -295,6 +296,7 @@ mod tests {
             ("names.rs", include_str!("names.rs")),
             ("neighbours.rs", include_str!("neighbours.rs")),
             ("networks.rs", include_str!("networks.rs")),
+            ("policy_store.rs", include_str!("policy_store.rs")),
             ("relay.rs", include_str!("relay.rs")),
             ("resolving.rs", include_str!("resolving.rs")),
             ("renaming.rs", include_str!("renaming.rs")),
@@ -351,7 +353,8 @@ mod tests {
         for token in TOKENS {
             assert!(
                 !outside_the_report.contains(token),
-                "`service.rs` names `{token}` outside `describe` and `peers_page`, where only the                  report is built"
+                "`service.rs` names `{token}` outside `describe` and `peers_page`, where only the \
+                 report is built"
             );
         }
 

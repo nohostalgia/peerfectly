@@ -2543,6 +2543,8 @@ impl Service {
                 relay_moved: None,
                 names_withheld: None,
                 windowless: false,
+                policy: false,
+                groups: Vec::new(),
                 ipv4_block: None,
                 accused: Vec::new(),
                 peers: Vec::new(),
@@ -2639,6 +2641,13 @@ impl Service {
             }),
             relay_moved: node.relay_moved(&state.params),
             windowless: state.params.snapshot_window == 0,
+            policy: state.params.policy.is_some(),
+            groups: state
+                .settings_of(&node.identity().device_id())
+                .groups
+                .iter()
+                .map(|group| group.as_str().to_owned())
+                .collect(),
             names_withheld: network.names_withheld().map(|domain| {
                 format!("{} is already sent through {}", domain.domain, domain.through)
             }),
@@ -2709,6 +2718,16 @@ impl Service {
                 standing,
                 last_contact: crate::describing::contact(&membership.contacts, device),
                 admin: record.role == roster::types::Role::Admin,
+                groups: leaf
+                    .settings
+                    .groups
+                    .iter()
+                    .map(|group| group.as_str().to_owned())
+                    .collect(),
+                policy_room: (leaf.settings.mode == roster::leaf::Mode::Light).then(|| {
+                    u64::try_from(roster::policy::policy_room(&record.capabilities))
+                        .unwrap_or(u64::MAX)
+                }),
             });
         }
         let next = more.then(|| page.last().map(|(device, _)| device.to_hex())).flatten();
@@ -4688,6 +4707,311 @@ impl Service {
         self.sign_parameters(&network, &label, &state, params, issued).await
     }
 
+    /// A device's access groups, shown, or set as an admin with a preview
+    /// first (`access-control`).
+    async fn groups(
+        &self,
+        which: Option<&Label>,
+        target: &crate::control::Target,
+        set: Option<&[String]>,
+        confirm: Option<&str>,
+    ) -> Outcome {
+        const CHOOSE: &str = "Rename one of them first, so that each answers to a name of its own.";
+        let Some(set) = set else {
+            let network = match self.which(which).await {
+                Ok(network) => network,
+                Err(cause) => {
+                    return Outcome::Failed { message: cause.to_string(), left_behind: Vec::new() };
+                }
+            };
+            let state = match network.node().state().await {
+                Ok(state) => state,
+                Err(cause) => return Outcome::refused(cause.to_string()),
+            };
+            return match crate::revoking::find(&state, target, CHOOSE) {
+                Ok(found) => Outcome::GroupsShown {
+                    device: crate::control::Named::new(
+                        &found.record.id,
+                        Some(found.record.name.clone()),
+                    ),
+                    groups: found.settings.groups.iter().map(|g| g.as_str().to_owned()).collect(),
+                },
+                Err(refusal) => Outcome::refused(refusal),
+            };
+        };
+        let (network, state) = match self.for_an_admin_act(which, "sets groups").await {
+            Ok(held) => held,
+            Err(refused) => return refused,
+        };
+        let found = match crate::revoking::find(&state, target, CHOOSE) {
+            Ok(found) => found,
+            Err(refusal) => return Outcome::refused(format!("{refusal}. Nothing was signed.")),
+        };
+        // An admin's groups are the founder's to change. The preview signs
+        // nothing, so it is shown to any admin; the founder's words are asked
+        // where the change is signed.
+        if confirm.is_some()
+            && let Some(refusal) =
+                founders_alone(&state, &found.record.id, "peerfectly groups <device>")
+        {
+            return refusal;
+        }
+        let named = crate::control::Named::new(&found.record.id, Some(found.record.name.clone()));
+        let mut groups = Vec::with_capacity(set.len());
+        for name in set {
+            if name == roster::leaf::ADMIN_GROUP {
+                return Outcome::refused(format!("{ADMIN_FOLLOWS_THE_ROLE}. Nothing was signed."));
+            }
+            match roster::leaf::Group::new(name.as_str()) {
+                Ok(group) => groups.push(group),
+                Err(_) => {
+                    return Outcome::refused(format!(
+                        "{} is not a group: lowercase letters, digits, `-` and `_`, as a name or \
+                         as `key:value`. Nothing was signed.",
+                        crate::control::shown(name)
+                    ));
+                }
+            }
+        }
+        let settings = match roster::leaf::DeviceSettings::new(
+            found.settings.mode,
+            groups,
+            found.settings.ipv4,
+            found.settings.relay,
+        ) {
+            Ok(settings) => settings,
+            Err(cause) => {
+                return Outcome::refused(format!("{named}: {cause}. Nothing was signed."));
+            }
+        };
+        if settings.groups == found.settings.groups {
+            return Outcome::refused(format!(
+                "{named} carries those groups already. Nothing was signed."
+            ));
+        }
+        let mut after = state.clone();
+        after.set_settings(found.record.id, settings.clone());
+        let shown: Vec<&str> = settings.groups.iter().map(roster::leaf::Group::as_str).collect();
+        let change = if shown.is_empty() {
+            format!("{named} carries no group")
+        } else {
+            format!("{named} carries {}", shown.join(", "))
+        };
+        let body = roster::types::OperationBody::SetDevice {
+            device: found.record.id,
+            change: roster::leaf::SettingsChange {
+                groups: Some(settings.groups),
+                ..roster::leaf::SettingsChange::default()
+            },
+        };
+        self.policy_act(&network, &state, &after, change, Ok(vec![body]), confirm).await
+    }
+
+    /// The network's access policy: shown, changed or replaced, with a preview
+    /// before anything is signed (`access-control`).
+    async fn policy(
+        &self,
+        which: Option<&Label>,
+        action: &crate::control::PolicyAction,
+        confirm: Option<&str>,
+    ) -> Outcome {
+        use crate::control::PolicyAction;
+        const CHOOSE: &str = "Rename one of them first, so that each answers to a name of its own.";
+        if let PolicyAction::Show | PolicyAction::Allowed { .. } = action {
+            let network = match self.which(which).await {
+                Ok(network) => network,
+                Err(cause) => {
+                    return Outcome::Failed { message: cause.to_string(), left_behind: Vec::new() };
+                }
+            };
+            let state = match network.node().state().await {
+                Ok(state) => state,
+                Err(cause) => return Outcome::refused(cause.to_string()),
+            };
+            if let PolicyAction::Allowed { device } = action {
+                return match crate::revoking::find(&state, device, CHOOSE) {
+                    Ok(found) => Outcome::AllowedShown {
+                        device: crate::control::Named::new(
+                            &found.record.id,
+                            Some(found.record.name.clone()),
+                        ),
+                        allowed: crate::policing::describe(
+                            &network.node().allowance_of(&found.record.id),
+                        ),
+                    },
+                    Err(refusal) => Outcome::refused(refusal),
+                };
+            }
+            let leaves = state
+                .params
+                .policy
+                .as_ref()
+                .and_then(roster::policy::Policy::leaves)
+                .map(|leaves| {
+                    leaves
+                        .iter()
+                        .map(|(group, leaf)| crate::control::PolicyLeafShown {
+                            group: group.as_str().to_owned(),
+                            entries: leaf
+                                .entries()
+                                .iter()
+                                .map(crate::policing::EntryText::of)
+                                .collect(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            return Outcome::PolicyShown(crate::control::PolicyShown {
+                network: network.label().to_string(),
+                leaves,
+                file: crate::policing::export(state.params.policy.as_ref()),
+            });
+        }
+        let (network, state) = match self.for_an_admin_act(which, "changes the access policy").await
+        {
+            Ok(held) => held,
+            Err(refused) => return refused,
+        };
+        let current = state.params.policy.as_ref();
+        let held_leaf = |group: &roster::leaf::Group| {
+            current.and_then(|policy| policy.leaf(group)).map(|leaf| leaf.entries().to_vec())
+        };
+        let (changes, change) = match action {
+            PolicyAction::Show | PolicyAction::Allowed { .. } => return Outcome::Done,
+            PolicyAction::Add { group, entry } | PolicyAction::Remove { group, entry } => {
+                let Ok(destination) = roster::leaf::Group::destination(group.as_str()) else {
+                    return Outcome::refused(format!(
+                        "{} is not a group, nor `*` for every device. Nothing was signed.",
+                        crate::control::shown(group)
+                    ));
+                };
+                let entry_made = match entry.entry() {
+                    Ok(made) => made,
+                    Err(cause) => return Outcome::refused(format!("{cause}. Nothing was signed.")),
+                };
+                let mut entries = held_leaf(&destination).unwrap_or_default();
+                let adding = matches!(action, PolicyAction::Add { .. });
+                if adding {
+                    if entries.contains(&entry_made) {
+                        return Outcome::refused(format!(
+                            "{} holds that entry already. Nothing was signed.",
+                            crate::control::shown(group)
+                        ));
+                    }
+                    entries.push(entry_made);
+                } else {
+                    let before = entries.len();
+                    entries.retain(|held| *held != entry_made);
+                    if entries.len() == before {
+                        return Outcome::refused(format!(
+                            "{} holds no such entry: `policy show` lists them as they are. \
+                             Nothing was signed.",
+                            crate::control::shown(group)
+                        ));
+                    }
+                }
+                let leaf = if entries.is_empty() {
+                    None
+                } else {
+                    match roster::policy::PolicyLeaf::new(entries) {
+                        Ok(leaf) => Some(leaf),
+                        Err(cause) => {
+                            return Outcome::refused(format!("{cause}. Nothing was signed."));
+                        }
+                    }
+                };
+                let words = format!(
+                    "{} an entry {} {}",
+                    if adding { "adds" } else { "removes" },
+                    if adding { "towards" } else { "from" },
+                    crate::control::shown(group)
+                );
+                (vec![(destination, leaf)], words)
+            }
+            PolicyAction::Apply { file } => {
+                let wanted = match crate::policing::read(file) {
+                    Ok(wanted) => wanted,
+                    Err(cause) => return Outcome::refused(format!("{cause}. Nothing was signed.")),
+                };
+                let changes = crate::policing::changes(current, &wanted);
+                if changes.is_empty() {
+                    return Outcome::refused(
+                        "the file is the network's policy already. Nothing was signed.".to_owned(),
+                    );
+                }
+                let groups: Vec<&str> = changes.iter().map(|(group, _)| group.as_str()).collect();
+                (changes.clone(), format!("replaces the policy of {}", groups.join(", ")))
+            }
+        };
+        let after = match crate::policing::after_policy(&state, &changes) {
+            Ok(after) => after,
+            Err(cause) => return Outcome::refused(format!("{cause}. Nothing was signed.")),
+        };
+        let bodies = crate::policing::acts(changes);
+        self.policy_act(&network, &state, &after, change, bodies, confirm).await
+    }
+
+    /// Refuses a change of groups or policy the boards cannot hold, shows what
+    /// it would do until a person confirms it, then signs it: one act, or
+    /// several where it is larger than one operation carries.
+    async fn policy_act(
+        &self,
+        network: &Arc<Network>,
+        state: &roster::state::RosterState,
+        after: &roster::state::RosterState,
+        change: String,
+        bodies: core::result::Result<Vec<roster::types::OperationBody>, String>,
+        confirm: Option<&str>,
+    ) -> Outcome {
+        // What the boards can hold is said first: a person acts on it by
+        // changing groups, where a leaf too large for one act is a rarer case.
+        if let Some(refusal) = crate::policing::budget_refusal(&crate::policing::over_budget(after))
+        {
+            return Outcome::refused(refusal);
+        }
+        let bodies = match bodies {
+            Ok(bodies) => bodies,
+            Err(cause) => return Outcome::refused(format!("{cause}. Nothing was signed.")),
+        };
+        let against = roster::hex::encode(&state.root());
+        let Some(confirmed) = confirm else {
+            return Outcome::PolicyPreview(crate::control::PolicyPreview {
+                network: network.label().to_string(),
+                change,
+                lines: crate::policing::preview(state, after),
+                acts: bodies.len(),
+                first: state.params.policy.is_none() && after.params.policy.is_some(),
+                against,
+            });
+        };
+        // What is signed is what the person saw: a roster that moved since
+        // could make the same words mean another change.
+        if confirmed != against {
+            return Outcome::refused(MOVED_WHILE_DECIDING.to_owned());
+        }
+        let label = network.label().clone();
+        if bodies.len() > 1 && !signs_here(network.node().identity()) {
+            return Outcome::refused(format!(
+                "this change takes {} acts, and this device's key signs elsewhere one act at a \
+                 time: apply the policy in parts of fewer groups. Nothing was signed.",
+                bodies.len()
+            ));
+        }
+        let mut outcome = Outcome::Done;
+        for body in bodies {
+            let issued = crate::clock::signing_time();
+            let current = match network.node().state().await {
+                Ok(current) => current,
+                Err(cause) => return Outcome::refused(cause.to_string()),
+            };
+            outcome = self.sign_one(network, &label, &current, body, issued).await;
+            if !matches!(outcome, Outcome::Reported(_)) {
+                return outcome;
+            }
+        }
+        outcome
+    }
+
     /// The network an admin's act on its roster is for, with its state, where
     /// this device may sign one now; refused in words otherwise, with nothing
     /// signed.
@@ -5663,6 +5987,20 @@ impl Service {
                     Err(cause) => Self::said(Err(cause)),
                 }
             }
+            Command::Groups { network, device, set, confirm } => match Self::wanted(network) {
+                Ok(label) => {
+                    self.groups(label.as_ref(), &device, set.as_deref(), confirm.as_deref()).await
+                }
+                Err(cause) => {
+                    Outcome::Failed { message: cause.to_string(), left_behind: Vec::new() }
+                }
+            },
+            Command::Policy { network, action, confirm } => match Self::wanted(network) {
+                Ok(label) => self.policy(label.as_ref(), &action, confirm.as_deref()).await,
+                Err(cause) => {
+                    Outcome::Failed { message: cause.to_string(), left_behind: Vec::new() }
+                }
+            },
             Command::SetAnchors { network, anchors } => match Self::wanted(network) {
                 Ok(label) => self.set_anchors(label.as_ref(), &anchors).await,
                 Err(cause) => {
@@ -8983,6 +9321,10 @@ struct Inviting {
     minutes: Option<u32>,
 }
 
+/// The refusal of a person giving a device the group `admin`.
+const ADMIN_FOLLOWS_THE_ROLE: &str = "`admin` is every admin's group, by its role: nobody gives it. \
+     A device is an admin when it joins with an invite made with `--admin`";
+
 /// What the device an invite brings will be, checked against `state`: a name
 /// a resolver answers, groups that read, and an address inside the network's
 /// range that no device holds.
@@ -8994,7 +9336,12 @@ fn invited_from(
     let groups = asked
         .groups
         .iter()
-        .map(|group| roster::leaf::Group::new(group).map_err(|cause| format!("`{group}`: {cause}")))
+        .map(|group| {
+            if group == roster::leaf::ADMIN_GROUP {
+                return Err(ADMIN_FOLLOWS_THE_ROLE.to_owned());
+            }
+            roster::leaf::Group::new(group).map_err(|cause| format!("`{group}`: {cause}"))
+        })
         .collect::<core::result::Result<Vec<_>, _>>()?;
     let ipv4 = match asked.ipv4.as_deref().map(str::trim) {
         None => None,
@@ -17307,6 +17654,203 @@ mod tests {
         assert!(state.params.anchors.is_empty(), "cleared");
     }
 
+    /// Groups and the policy as an admin changes them (`access-control`): a
+    /// preview with nothing signed, then a confirmation carrying the root it
+    /// was made against; a stale confirmation and a change past a board's
+    /// budget are refused before anything is signed.
+    #[tokio::test]
+    async fn an_admin_previews_then_signs_groups_and_policy() {
+        use crate::control::{PolicyAction, Target};
+        use crate::policing::EntryText;
+
+        let fixture = fixture(None).await;
+        let founder = Arc::clone(
+            fixture.service.node().await.expect("the fixture holds a network").identity(),
+        );
+        let laptop = add_a_device(&fixture.service, &founder).await;
+        fixture.service.admit(&laptop).await.expect("admits");
+        let node = fixture.service.node().await.expect("the fixture holds a network");
+        let laptop_device = || Target::Name("laptop".to_owned());
+        let heads_before = node.heads().await;
+
+        // Groups: previewed, nothing signed; then confirmed.
+        let groups = |confirm: Option<String>| Command::Groups {
+            network: None,
+            device: laptop_device(),
+            set: Some(vec!["role:sensore".to_owned()]),
+            confirm,
+        };
+        let preview = fixture.service.handle(groups(None)).await;
+        let Outcome::PolicyPreview(preview) = preview else { panic!("{preview:?}") };
+        assert!(preview.lines.is_empty(), "no policy: nobody gains or loses: {preview:?}");
+        assert!(!preview.first);
+        assert_eq!(node.heads().await, heads_before, "a preview signs nothing");
+        let signed = fixture.service.handle(groups(Some(preview.against))).await;
+        assert!(matches!(signed, Outcome::Reported(_)), "{signed:?}");
+        let state = node.state().await.expect("derives");
+        let laptop_id = state.devices.named("laptop").first().expect("admitted").record.id;
+        assert_eq!(state.settings_of(&laptop_id).groups.len(), 1);
+
+        // The first policy: previewed as such, refused against a stale root,
+        // signed against the right one.
+        let entry =
+            EntryText { from: "*".to_owned(), same: Vec::new(), ports: vec!["tcp 22".to_owned()] };
+        let add = |confirm: Option<String>| Command::Policy {
+            network: None,
+            action: PolicyAction::Add { group: "role:sensore".to_owned(), entry: entry.clone() },
+            confirm,
+        };
+        let preview = fixture.service.handle(add(None)).await;
+        let Outcome::PolicyPreview(preview) = preview else { panic!("{preview:?}") };
+        assert!(preview.first, "the network's first policy is said");
+        assert!(
+            preview.lines.iter().any(|line| line.after == "tcp 22" && line.before == "everything"),
+            "{preview:?}"
+        );
+        let stale = fixture.service.handle(add(Some("00".repeat(32)))).await;
+        let Outcome::Failed { message, .. } = stale else { panic!("{stale:?}") };
+        assert!(message.contains("changed while you were deciding"), "{message}");
+        let signed = fixture.service.handle(add(Some(preview.against))).await;
+        assert!(matches!(signed, Outcome::Reported(_)), "{signed:?}");
+        let state = node.state().await.expect("derives");
+        assert!(state.params.policy.is_some(), "the policy is in the roster");
+        let shown = fixture
+            .service
+            .handle(Command::Policy { network: None, action: PolicyAction::Show, confirm: None })
+            .await;
+        let Outcome::PolicyShown(shown) = shown else { panic!("{shown:?}") };
+        assert_eq!(shown.leaves.len(), 1);
+        assert!(shown.file.contains("role:sensore"), "{}", shown.file);
+
+        // Applying the exported file changes nothing, and says so.
+        let again = fixture
+            .service
+            .handle(Command::Policy {
+                network: None,
+                action: PolicyAction::Apply { file: shown.file },
+                confirm: None,
+            })
+            .await;
+        let Outcome::Failed { message, .. } = again else { panic!("{again:?}") };
+        assert!(message.contains("already"), "{message}");
+
+        // A board: its own leaves past its budget are refused before signing.
+        let light = roster::types::OperationBody::SetDevice {
+            device: laptop_id,
+            change: roster::leaf::SettingsChange {
+                mode: Some(roster::leaf::Mode::Light),
+                ..roster::leaf::SettingsChange::default()
+            },
+        };
+        let issued = crate::clock::signing_time();
+        let network = fixture.service.which(None).await.expect("one network");
+        let made_light = fixture
+            .service
+            .sign_one(&network, &network.label().clone(), &state, light, issued)
+            .await;
+        assert!(matches!(made_light, Outcome::Reported(_)), "{made_light:?}");
+        let mut file = String::new();
+        for port in 1..=100_u16 {
+            file.push_str(&format!(
+                "[[to.\"role:sensore\"]]\nfrom = \"role:x{port}\"\nsame = [\"site\"]\nports = [\"tcp {port}\"]\n\n"
+            ));
+        }
+        let heads = node.heads().await;
+        let over = fixture
+            .service
+            .handle(Command::Policy {
+                network: None,
+                action: PolicyAction::Apply { file },
+                confirm: None,
+            })
+            .await;
+        let Outcome::Failed { message, .. } = over else { panic!("{over:?}") };
+        assert!(message.contains("more of the policy than they keep"), "{message}");
+        assert_eq!(node.heads().await, heads, "nothing was signed");
+    }
+
+    /// An admin's groups are the founder's to change: any admin sees the
+    /// preview, which signs nothing, and the signing asks the founder's words.
+    #[tokio::test]
+    async fn an_admins_groups_are_previewed_freely_and_signed_by_the_founder() {
+        use crate::control::Target;
+
+        let fixture = fixture(None).await;
+        let node = fixture.service.node().await.expect("the fixture holds a network");
+        let state = node.state().await.expect("derives");
+        let own = state.devices.get(&node.identity().device_id()).expect("held").name.clone();
+        let heads = node.heads().await;
+        let groups = |confirm: Option<String>| Command::Groups {
+            network: None,
+            device: Target::Name(own.clone()),
+            set: Some(vec!["role:server".to_owned()]),
+            confirm,
+        };
+        let preview = fixture.service.handle(groups(None)).await;
+        let Outcome::PolicyPreview(preview) = preview else { panic!("{preview:?}") };
+        let signed = fixture.service.handle(groups(Some(preview.against))).await;
+        let Outcome::Failed { message, .. } = signed else { panic!("{signed:?}") };
+        assert!(message.contains("--founder"), "{message}");
+        assert_eq!(node.heads().await, heads, "nothing was signed");
+    }
+
+    /// `admin` is nobody's to give, and `*` is a destination: "the admins
+    /// reach every device" is one entry, previewed like any other
+    /// (`access-control`).
+    #[tokio::test]
+    async fn the_admins_reach_every_device_by_one_entry() {
+        use crate::control::{PolicyAction, Target};
+        use crate::policing::EntryText;
+
+        let fixture = fixture(None).await;
+        let founder = Arc::clone(
+            fixture.service.node().await.expect("the fixture holds a network").identity(),
+        );
+        let laptop = add_a_device(&fixture.service, &founder).await;
+        fixture.service.admit(&laptop).await.expect("admits");
+        let node = fixture.service.node().await.expect("the fixture holds a network");
+        let heads = node.heads().await;
+
+        let given = fixture
+            .service
+            .handle(Command::Groups {
+                network: None,
+                device: Target::Name("laptop".to_owned()),
+                set: Some(vec!["admin".to_owned()]),
+                confirm: None,
+            })
+            .await;
+        let Outcome::Failed { message, .. } = given else { panic!("{given:?}") };
+        assert!(message.contains("nobody gives it"), "{message}");
+        assert_eq!(node.heads().await, heads, "nothing was signed");
+
+        let entry = EntryText { from: "admin".to_owned(), same: Vec::new(), ports: Vec::new() };
+        let add = |confirm: Option<String>| Command::Policy {
+            network: None,
+            action: PolicyAction::Add { group: "*".to_owned(), entry: entry.clone() },
+            confirm,
+        };
+        let preview = fixture.service.handle(add(None)).await;
+        let Outcome::PolicyPreview(preview) = preview else { panic!("{preview:?}") };
+        // The laptop, a member in no group, loses what it opened towards the
+        // founder's device; the founder's, an admin, keeps everything.
+        assert!(
+            preview.lines.iter().any(|line| line.from.groups.is_empty()
+                && line.to.groups == ["admin"]
+                && line.after == "nothing"),
+            "{preview:?}"
+        );
+        assert!(
+            preview.lines.iter().all(|line| line.from.groups != ["admin"]),
+            "an admin loses nothing: {preview:?}"
+        );
+        let signed = fixture.service.handle(add(Some(preview.against))).await;
+        assert!(matches!(signed, Outcome::Reported(_)), "{signed:?}");
+        let state = node.state().await.expect("derives");
+        let policy = state.params.policy.expect("the policy is in the roster");
+        assert!(policy.leaf(&roster::leaf::Group::everyone()).is_some(), "the leaf of `*`");
+    }
+
     /// An admin gives a device the lowest free offset, once; moving the block
     /// moves every device at once and keeps every offset; a block too small
     /// for an offset held is refused with nothing signed.
@@ -17454,6 +17998,7 @@ mod tests {
                 signing: hex_of(KeyPurpose::Signing),
                 transport: hex_of(KeyPurpose::Transport),
                 attestation: hex_of(KeyPurpose::Attestation),
+                policy_room: None,
             }
         };
         for part in [0..3_u32, 3..6] {
@@ -17517,6 +18062,7 @@ mod tests {
                 signing: hex_of(KeyPurpose::Signing),
                 transport: hex_of(KeyPurpose::Transport),
                 attestation: hex_of(KeyPurpose::Attestation),
+                policy_room: None,
             }
         };
         for part in (0..BOARDS).step_by(50) {

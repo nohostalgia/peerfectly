@@ -107,8 +107,8 @@ whose stated id disagrees. The id is therefore redundant on the wire; it costs
 
 ## 5. Operation types and bodies
 
-The set is closed at nine. Adding a tenth means deciding how it merges
-against all nine existing types, so it is a change to the roster's semantics,
+The set is closed at ten. Adding an eleventh means deciding how it merges
+against all ten existing types, so it is a change to the roster's semantics,
 not an additive one. An unrecognized `type` is an error — never a skip, because
 the operation you cannot read might be a revocation.
 
@@ -123,6 +123,7 @@ the operation you cannot read might be a revocation.
 | `set_network` | A `NetworkParams` map directly |
 | `set_device` | A `SettingsChange` map (below) |
 | `admit_batch` | A `BatchHeader` map (§37) |
+| `set_policy` | `{ "leaves": [ { "group": tstr, "entries": [ Entry ... ] } ... ] }` (below) |
 
 Note `rename`'s key order: `name` (4) precedes `device` (6), by length.
 
@@ -175,6 +176,55 @@ Each field is an array of **zero or one** values: empty leaves the field alone,
 one value sets it. A value of the empty byte string clears an address or a
 relay. At least one field must be set. The settings themselves are §33's.
 
+### set_policy
+
+```text
+SetPolicy = { "leaves": [ { "group": tstr, "entries": [ Entry ... ] } ... ] }
+                                    ; a group, or "*" for every device
+Entry = {
+  ? "dst": any,            ; reserved: refused (`invalid_value`)
+  "from": tstr,            ; "*" or a group
+  "same": [ tstr ... ],    ; keys both ends share, sorted, at most 4
+  "ports": [ Range ... ]   ; sorted, at most 16; none is every port
+}
+
+Range = { "last": uint, "first": uint, "proto": "tcp" / "udp" / "any" }
+```
+
+Sets the policy leaves of one or more destination groups: who may open
+connections towards their members (`access-control`). The leaves are sorted by
+group, each group once, at least one. Entries are sorted, without repeats, at
+most 256. **No entries removes the leaf.** Several groups in one operation, so
+that one signature covers a policy applied whole; each leaf still resolves on
+its own (§16), and the operation's size bound (§10) is what limits how many. `dst` is reserved for subnet routers:
+an entry carrying it is refused until they exist. A port range runs from `first`
+to `last`, both included, `first` at least 1 and `last` at least `first`.
+
+A group is a plain name or `key:value`: lowercase letters, digits, `-` and `_`,
+with at most one `:` between a non-empty key and value, 32 bytes in all. A
+device carries at most one group per key; a `same` key is spelled as a plain
+group. A leaf's destination is a group or `*`: the leaf of `*` governs every
+device, beside the leaves of its own groups.
+
+`admin` is every admin's group, by its role. No act gives it: a `set_device`
+naming it is refused where it is made, and a leaf carrying it is matched as if
+it did not. Both ends of an opening are judged by their leaf's groups and, for
+an admin (its record's `role`), `admin`, which counts towards no bound.
+
+**A light member's leaves.** A light member holds the parameters with the
+policy by its root, and takes the leaves of its destinations (its groups', and
+`*`'s) apart, in pieces that each fit the least message every end takes: first a
+leaf's head, its number of entries (`u16be`) and its `Proof` in the policy tree;
+then its entries, each as its own canonical bytes, preceded by their length
+(`u16be`). It hashes them as they come — a leaf's value is
+`BLAKE3-derive("peerfectly policy leaf v1", leaf bytes)`, and a leaf's bytes are
+the CBOR array header of its entries followed by each entry's bytes — and
+believes the leaf only once every entry came and the hash proves against the
+root. It keeps them compact, in a store of the room it declared at admission as
+the capability `policy_room:<bytes>` (a decimal number); an admin's device
+refuses an act that would give a light member more than that room, none
+declared counting as 0 (`access-control` D9, D16).
+
 ### NetworkParams
 
 ```text
@@ -182,7 +232,7 @@ NetworkParams = {
   "ula": bstr,
   ? "ipv4": bstr(5),
   "relay": [] / [tstr],
-  ? "policy": [ Rule ... ],
+  ? "policy": Policy,
   "suffix": tstr,
   ? "anchors": [ bstr(32) ... ],
   "founder": Founder,
@@ -192,7 +242,7 @@ NetworkParams = {
 
 Founder = { "signing": bstr(32), "transport": bstr(32) }
 
-Rule = { "to": tstr, "from": tstr }
+Policy = { "root": bstr(32) } / { "leaves": [ { "group": tstr, "entries": [ Entry ... ] } ... ] }
 
 Leaving = {
   "relay": tstr,
@@ -213,9 +263,12 @@ existed.
 
 `anchors` names the full members light members fall back to: device ids, sorted,
 without repeats, at most 32. An entry naming a device that is not a member is
-ignored by derivation. `policy` is the access policy: rules letting members of
-group `from` open sessions to members of group `to`, sorted, without repeats, at
-most 256. With no policy every member may reach every other.
+ignored by derivation. `policy` is the access policy (`set_policy` above): a full
+member's state carries its leaves, sorted by group, and a light member's its
+root alone; both make the same `policy` parameter leaf (§33). **An operation's
+parameters never carry it**: a `create_network` or `set_network` whose
+parameters hold `policy` is refused (`invalid_value`), since only `set_policy`
+sets it. With no policy every member may open towards every other.
 
 In derived state the parameters are leaves, one per parameter (§33), and a
 `set_network` changes only the leaves it changes (§16).
@@ -456,7 +509,10 @@ its peers reject, which is a fork. They change only with the domain tag.
 | Groups per device | 16 |
 | Group name | 32 bytes |
 | Anchors | 32 |
-| Access policy rules | 256 |
+| Entries per policy leaf | 256 |
+| `same` keys per entry | 4 |
+| Port ranges per entry | 16 |
+| Groups per light member | 4 (judged when an admin sets them, §33) |
 | Entries per batch | 65 536 |
 | Batch label | 64 bytes |
 | Batch entry serial | 64 bytes |
@@ -642,6 +698,10 @@ each changes:
 - `set_device` **per field**: mode, groups, address and relay each take their
   latest writer. A device admitted by a batch starts from the header's mode and
   groups and its entry's address.
+- `set_policy` **per destination group**: each group's leaf takes its latest
+  writer, from the leaves the base held. Two admins changing the leaves of two
+  groups at once both take effect. The `policy` parameter leaf is the root of
+  the leaves that result; a `set_network` never changes it.
 
 Device **capabilities are immutable**: no operation type changes them.
 
@@ -1037,7 +1097,10 @@ value = BLAKE3-derive("peerfectly device leaf v1", DeviceLeaf bytes)
 
 `ipv4` is an assigned address, four bytes, or empty; `relay` a relay key, 32
 bytes, or empty; `mode` is `"full"` or `"light"`; groups are sorted, without
-repeats, at most 16 of at most 32 bytes each. Every field is present: an address
+repeats, at most one per key, at most 16 of at most 32 bytes each. A light member
+carries at most 4, judged where an admin sets them rather than where a leaf is
+read: two admins at once can derive a light member with more, and its leaf
+still reads. Every field is present: an address
 not set is the empty string, which has one spelling.
 
 **Parameters.** Each parameter is a leaf of its own, so it can be proved, fetched
@@ -1057,7 +1120,7 @@ value = BLAKE3-derive("peerfectly parameter leaf v1", value bytes)
 | `relays` | `[ tstr ]`, exactly one in this version |
 | `leaving` | `{ "relay": tstr, "until": uint }` |
 | `anchors` | device ids, sorted, without repeats, at most 32 |
-| `policy` | rules `{ "to": tstr, "from": tstr }`, sorted, without repeats, at most 256 |
+| `policy` | the root of the policy tree, `bstr(32)` (below) |
 | `window` | the freshness window in seconds, `uint` |
 
 **A leaf is absent when its parameter has its default** — no IPv4 range, no
@@ -1065,6 +1128,19 @@ relay, not moving, no anchors, no policy — and a present leaf must carry
 something else: an empty anchor list written out would be a second spelling of
 none, and so a second root for one state. A leaf whose name this format does not
 know is refused, never skipped.
+
+**Policy leaves.** The access policy is a tree of its own, one leaf per
+destination group, and the `policy` parameter carries its root:
+
+```text
+key   = BLAKE3-derive("peerfectly policy position v1", group)
+value = BLAKE3-derive("peerfectly policy leaf v1", [ Entry ... ] bytes)
+```
+
+A member holding the parameters holds 32 bytes of policy, and checks any leaf
+it is handed against them with a proof in the policy tree. A network with no
+policy has no `policy` leaf, so its roots are those it had before policies
+existed.
 
 ## 34. The state root
 
@@ -1093,11 +1169,15 @@ A root commits to its state by hash, so the state itself travels apart to a full
 member that holds nothing yet: as its leaves, in pieces of at most 65 536 bytes.
 
 ```text
-StatePiece = { "devices": [ bstr ... ], "parameters": [ { "name": tstr, "value": bstr } ... ] }
+StatePiece = { "devices": [ bstr ... ], ? "policies": [ bstr ... ],
+               "parameters": [ { "name": tstr, "value": bstr } ... ] }
 ```
 
-`devices` are encoded device leaves, in the order of their ids; `parameters` are
-present in the first piece only. **Nothing is believed until the last piece is
+`devices` are encoded device leaves, in the order of their ids; `policies` are
+the policy's leaves as `{ "group": tstr, "entries": [ Entry ... ] }`, in the
+order of their groups, left out of a piece that carries none; `parameters` are
+present in the first piece only. The leaves must make the root the `policy`
+parameter names. **Nothing is believed until the last piece is
 in**: the receiver rebuilds both trees, and takes the state only if it makes the
 root asked for. A device or a parameter given twice is refused. A piece that lies
 costs the receiver the download, never a wrong state. How pieces cross a session
@@ -1114,17 +1194,24 @@ over its entries, by device, and one over the pieces those entries travel in, by
 index — the **layout**.
 
 ```text
-BatchHeader = { "mode": tstr, "block": bstr, "count": uint, "label": tstr,
+BatchHeader = { "mode": tstr, "count": uint, "label": tstr,
                 "groups": [ tstr ... ], "layout": bstr(32), "pieces": uint,
-                "entries": bstr(32) }
+                "entries": bstr(32), "offsets": bstr,
+                ? "capabilities": [ tstr ... ] }
 BatchEntry  = { "ipv4": bstr, "keys": [ KeyEntry ... ], "name": tstr, "serial": bstr }
 BatchPiece  = { "batch": bstr(32), "index": uint, "proof": Proof,
                 "entries": [ BatchEntry ... ] }
 ```
 
-- `count` is 1 to 65 536; `pieces` is 1 to `count`. `block` is an IPv4 range, or
-  empty. `label` is at most 64 bytes. `mode` and `groups` are what every entry is
-  admitted with; the role is always member.
+- `count` is 1 to 65 536; `pieces` is 1 to `count`. `offsets` is the run of IPv4
+  offsets the entries are given theirs from (its first offset and its length, 4
+  bytes each), or empty. `label` is at most 64 bytes. `mode` and `groups` are what
+  every entry is admitted with; the role is always member.
+- `capabilities` are what every entry declares, sorted, without repeats, at most
+  16: a lot of boards declares there the room its boards keep for policy leaves
+  (`policy_room:<bytes>`). The key is written only where the lot declares some,
+  never empty, so a header without it is the bytes it was before it existed; a
+  node from before it refuses a header carrying it.
 - An entry is a device's public keys, name, serial (at most 64 bytes, or empty)
   and the address assigned from the block, or empty. It carries the rules every
   device keeps, checked as it arrives.

@@ -48,7 +48,13 @@ pub const MAX_CAPABILITY_LEN: usize = 128;
 /// which a light member holds and sends at every session, small.
 pub const MAX_GROUPS_PER_DEVICE: usize = 16;
 
-/// Maximum length in bytes of an access group's name.
+/// Maximum number of access groups a light member belongs to.
+///
+/// A light member holds the policy leaf of each of its groups, compiled within
+/// its budget (`access-control`): fewer groups, fewer leaves to fetch and keep.
+pub const MAX_GROUPS_PER_LIGHT: usize = 4;
+
+/// Maximum length in bytes of an access group's name, `key:value` included.
 pub const MAX_GROUP_LEN: usize = 32;
 
 /// Maximum number of anchors a network lists.
@@ -57,8 +63,20 @@ pub const MAX_GROUP_LEN: usize = 32;
 /// and fetches the list's leaf with a proof: the bound keeps that leaf small.
 pub const MAX_ANCHORS: usize = 32;
 
-/// Maximum number of rules in a network's access policy.
-pub const MAX_POLICY_RULES: usize = 256;
+/// Maximum number of entries in one policy leaf: who may open towards one
+/// destination group.
+pub const MAX_POLICY_ENTRIES: usize = 256;
+
+/// Maximum number of keys one policy entry asks the two ends to share.
+pub const MAX_SAME_KEYS: usize = 4;
+
+/// Maximum number of port ranges in one policy entry.
+pub const MAX_PORT_RANGES: usize = 16;
+
+/// Maximum number of policy leaves a network holds: destination groups with an
+/// entry. Not a design limit but a bound on what decoding reads at once; each
+/// device needs only the leaves of its own groups.
+pub const MAX_POLICY_LEAVES: usize = 65_536;
 
 /// Maximum number of entries one batch admission declares.
 ///
@@ -228,7 +246,7 @@ mod tests {
         assert_eq!(MAX_GROUPS_PER_DEVICE, 16);
         assert_eq!(MAX_GROUP_LEN, 32);
         assert_eq!(MAX_ANCHORS, 32);
-        assert_eq!(MAX_POLICY_RULES, 256);
+        assert_eq!(MAX_POLICY_ENTRIES, 256);
         assert_eq!(MAX_BATCH_ENTRIES, 65_536);
         assert_eq!(MAX_BATCH_LABEL_LEN, 64);
         assert_eq!(MAX_STATE_PIECE_SIZE, 65_536);

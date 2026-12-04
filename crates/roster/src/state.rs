@@ -216,6 +216,14 @@ impl RosterState {
         *hasher.finalize().as_bytes()
     }
 
+    /// The groups `device` is judged by under an access policy: its leaf's,
+    /// and `admin` while it is an admin (`leaf::judged_groups`). None for a
+    /// device the state does not hold.
+    #[must_use]
+    pub fn judged_groups(&self, device: &DeviceId) -> Vec<crate::leaf::Group> {
+        self.devices.get(device).map(|leaf| leaf.judged_groups()).unwrap_or_default()
+    }
+
     /// Whether a device is currently an admin.
     #[must_use]
     pub fn is_admin(&self, device: &DeviceId) -> bool {
@@ -817,8 +825,23 @@ pub fn extend(
             } else {
                 next.params.founder
             };
+            let policy = next.params.policy.take();
             next.params = params.clone();
             next.params.founder = founder;
+            // The policy follows `set_policy` alone.
+            next.params.policy = policy;
+        }
+        OperationBody::SetPolicy(change) => {
+            // A state holding the policy by its root alone cannot be extended:
+            // the derivation that replaces it can.
+            for (group, leaf) in change.leaves() {
+                next.params.policy = crate::policy::Policy::with(
+                    next.params.policy.as_ref(),
+                    group.clone(),
+                    leaf.clone(),
+                )
+                .ok()?;
+            }
         }
         OperationBody::SetDevice { device, change } => {
             if change.mode.is_some() || change.ipv4.is_some() {
@@ -907,8 +930,11 @@ pub fn unauthorized_act(
         // How the network is reached is guarded below; the parameters' founder
         // leaf is guarded where it is applied.
         OperationBody::SetNetwork(params) => moves_without_transition(&state.params, params),
-        // A batch admits members only.
-        OperationBody::CreateNetwork { .. } | OperationBody::AdmitBatch(_) => false,
+        // A batch admits members only; the policy governs openings, which an
+        // admin may change for anyone.
+        OperationBody::CreateNetwork { .. }
+        | OperationBody::AdmitBatch(_)
+        | OperationBody::SetPolicy(_) => false,
     };
     governs_an_admin.then_some(Invalidity::UnauthorizedAuthor)
 }
@@ -1257,7 +1283,7 @@ fn resolve_in(dag: &Dag, base: &Base, mask: &[bool], memo: &mut Memo) -> Option<
                 }
                 let replace = added.get(&id).is_none_or(|(existing, _, _)| rank < *existing);
                 if replace {
-                    added.insert(id, (rank, entry.admitted_spec(), operation.id()));
+                    added.insert(id, (rank, entry.admitted_spec(header), operation.id()));
                 }
             }
             continue;
@@ -1347,16 +1373,22 @@ fn resolve_in(dag: &Dag, base: &Base, mask: &[bool], memo: &mut Memo) -> Option<
                 if *name == "founder" && !by_founder {
                     continue;
                 }
+                // The policy's root follows the policy leaves alone, which only
+                // `set_policy` sets.
+                if *name == "policy" {
+                    continue;
+                }
                 if leaves.get(name).is_none_or(|(existing, _)| rank > *existing) {
                     leaves.insert(name, (rank, value));
                 }
             }
         }
     }
-    let params = params_from_leaves(
+    let mut params = params_from_leaves(
         leaves.into_values().filter_map(|(_, value)| value).collect(),
         genesis_params,
     );
+    params.policy = resolved_policy(dag, base, mask)?;
 
     // Settings, each field of each device on its own, last writer wins. A
     // device starts from the settings the base held for it, where the base's
@@ -1597,6 +1629,49 @@ fn ancestor_state<'memo>(
         memo.states.insert(index, state);
     }
     memo.states.get(&index)?.as_ref()
+}
+
+/// The policy the held `set_policy` operations leave, each destination's leaf
+/// on its own: the latest writer of a leaf wins, from the leaves the base held.
+///
+/// `None` inside when no leaf is left, which is no policy. `None` outside when
+/// the base holds the policy by its root alone and an operation changes it: a
+/// full derivation starts from a full state, so this is a state it cannot
+/// derive rather than one to guess.
+fn resolved_policy(dag: &Dag, base: &Base, mask: &[bool]) -> Option<Option<crate::policy::Policy>> {
+    let held = base.state.params.policy.as_ref();
+    let mut leaves: BTreeMap<crate::leaf::Group, (Rank, Option<crate::policy::PolicyLeaf>)> =
+        BTreeMap::new();
+    let mut changed = false;
+    for (index, operation) in selected(dag, mask) {
+        if let OperationBody::SetPolicy(change) = &operation.core().body {
+            changed = true;
+            let rank = Rank::new(dag.depth(index), operation.id());
+            for (group, leaf) in change.leaves() {
+                if leaves.get(group).is_none_or(|(existing, _)| rank > *existing) {
+                    leaves.insert(group.clone(), (rank, leaf.clone()));
+                }
+            }
+        }
+    }
+    if !changed {
+        return Some(held.cloned());
+    }
+    let mut result = match held {
+        None => BTreeMap::new(),
+        Some(policy) => policy.leaves()?.clone(),
+    };
+    for (group, (_, leaf)) in leaves {
+        match leaf {
+            Some(leaf) => {
+                result.insert(group, leaf);
+            }
+            None => {
+                result.remove(&group);
+            }
+        }
+    }
+    Some(crate::policy::Policy::of(result))
 }
 
 /// Parameters as their leaves, by name.
@@ -1878,7 +1953,7 @@ mod reference {
                     }
                     let replace = added.get(&id).is_none_or(|(existing, _, _)| rank < *existing);
                     if replace {
-                        added.insert(id, (rank, entry.admitted_spec(), operation.id()));
+                        added.insert(id, (rank, entry.admitted_spec(header), operation.id()));
                     }
                 }
                 continue;
@@ -1967,16 +2042,21 @@ mod reference {
                     if *name == "founder" && !by_founder {
                         continue;
                     }
+                    // The policy's root follows the policy leaves alone.
+                    if *name == "policy" {
+                        continue;
+                    }
                     if leaves.get(name).is_none_or(|(existing, _)| rank > *existing) {
                         leaves.insert(name, (rank, value));
                     }
                 }
             }
         }
-        let params = params_from_leaves(
+        let mut params = params_from_leaves(
             leaves.into_values().filter_map(|(_, value)| value).collect(),
             genesis_params,
         );
+        params.policy = resolved_policy(dag, base, mask)?;
 
         // Settings, each field of each device on its own, last writer wins. A
         // device starts from the settings the base held for it, where the base's

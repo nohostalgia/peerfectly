@@ -39,8 +39,7 @@ pub struct Live {
     /// What the far end showed of its membership, for a node holding no roster
     /// to judge it by again when what it believes changes.
     evidence: std::sync::Mutex<Vec<u8>>,
-    /// Whether the far end opened it: the sessions this node accepted are the
-    /// ones its access policy decides.
+    /// Whether the far end opened it.
     inbound: std::sync::atomic::AtomicBool,
     /// The same peer, as convesso authenticates it.
     pub peer: PeerId,

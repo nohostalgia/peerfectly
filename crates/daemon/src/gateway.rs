@@ -25,11 +25,21 @@
 //!
 //! So a packet offered while down is refused with [`crate::Error::NotUp`]. That
 //! is not a verdict about the packet — it is an answer about the daemon.
+//!
+//! # The access policy, after the address rule
+//!
+//! A packet the address rule accepted then meets the network's access policy
+//! ([`tunnel::gate`]): an opening this device's policy does not allow from that
+//! peer is not delivered, and the refusal to send back is handed to the caller
+//! ([`Arrival::answer`]). Every packet the machine sends a peer is shown to the
+//! gate too, so it follows the connections a narrowed policy may have to cut.
 
 use std::net::IpAddr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use roster::id::DeviceId;
+use roster::policy::Allowance;
+use tunnel::gate::{Cut, Gate, Mode, Verdict};
 use tunnel::{Inbound, Ipv4Holdings, Outbound, Packets, Tunnel};
 
 use crate::limits;
@@ -82,6 +92,34 @@ impl Departure {
     }
 }
 
+/// What became of a packet that arrived on a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Arrival {
+    /// The address rule's verdict.
+    pub verdict: Inbound,
+    /// Whether the access policy kept it from the machine, though the address
+    /// rule accepted it.
+    pub filtered: bool,
+    /// The refusal to send back on the session, where the policy answers one.
+    pub answer: Option<Vec<u8>>,
+}
+
+impl Arrival {
+    /// Whether the packet reached the machine.
+    #[must_use]
+    pub const fn is_accepted(&self) -> bool {
+        self.verdict.is_accepted() && !self.filtered
+    }
+}
+
+impl core::ops::Deref for Arrival {
+    type Target = Inbound;
+
+    fn deref(&self) -> &Inbound {
+        &self.verdict
+    }
+}
+
 /// The path between sessions and the machine.
 pub struct Gateway {
     /// The rules. Not reimplemented here.
@@ -91,6 +129,10 @@ pub struct Gateway {
     tunnel: RwLock<Tunnel>,
     /// The device packets move over, while the tunnel is up.
     device: tokio::sync::Mutex<Option<Arc<dyn Packets>>>,
+    /// The access policy, and the flows it may have to cut.
+    gate: Mutex<Gate>,
+    /// What the gate's time is measured from: it is told the time, never keeps it.
+    started: std::time::Instant,
 }
 
 impl Gateway {
@@ -99,7 +141,66 @@ impl Gateway {
     /// The tunnel is down until something attaches one.
     #[must_use]
     pub fn new(tunnel: Tunnel) -> Self {
-        Self { tunnel: RwLock::new(tunnel), device: tokio::sync::Mutex::new(None) }
+        Self {
+            tunnel: RwLock::new(tunnel),
+            device: tokio::sync::Mutex::new(None),
+            gate: Mutex::new(Gate::new(Mode::Host)),
+            started: std::time::Instant::now(),
+        }
+    }
+
+    /// The gate's time, in milliseconds.
+    fn now(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Runs `act` on the gate, whatever a panicking holder left.
+    fn gate<T>(&self, act: impl FnOnce(&mut Gate) -> T) -> T {
+        match self.gate.lock() {
+            Ok(mut gate) => act(&mut gate),
+            Err(poisoned) => act(&mut poisoned.into_inner()),
+        }
+    }
+
+    /// The network has no access policy: every opening is allowed.
+    pub fn no_policy(&self) {
+        self.gate(Gate::set_no_policy);
+    }
+
+    /// What `peer` may open towards this device, under the network's policy.
+    /// Returns the connections it opened that this no longer allows: each
+    /// must be reset at both ends ([`Self::cut`]).
+    pub fn allow(&self, peer: DeviceId, allowance: Allowance) -> Vec<Cut> {
+        self.gate(|gate| gate.set_allowance(peer, allowance))
+    }
+
+    /// What `peer` may open towards this device now.
+    #[must_use]
+    pub fn allowance(&self, peer: &DeviceId) -> Allowance {
+        self.gate(|gate| gate.allowance(peer).clone())
+    }
+
+    /// `peer`'s session ended: what was followed for it goes.
+    pub fn forget(&self, peer: &DeviceId) {
+        self.gate(|gate| gate.forget(peer));
+    }
+
+    /// Hands this machine its end of a cut connection: the reset, as if the
+    /// peer had sent it. The peer's end goes on its session.
+    ///
+    /// # Errors
+    ///
+    /// When the tunnel is down, or the machine would not take it.
+    pub async fn cut(&self, cut: &Cut) -> crate::Result<()> {
+        self.deliver(&cut.to_host).await
+    }
+
+    /// Hands a packet to the machine: the one way anything reaches it.
+    async fn deliver(&self, packet: &[u8]) -> crate::Result<()> {
+        let device = self.device().await?;
+        device.deliver(packet).await.map_err(|cause| crate::Error::Refused {
+            cause: format!("the machine would not take a packet: {cause}"),
+        })
     }
 
     /// Attaches the device. This is what makes the tunnel up.
@@ -155,22 +256,30 @@ impl Gateway {
     /// When the packet was accepted and the machine would not take it. A
     /// delivery failure is not a verdict about the packet, so it is reported
     /// separately rather than dressed up as one.
-    pub async fn inbound(&self, session: DeviceId, packet: &[u8]) -> crate::Result<Inbound> {
+    pub async fn inbound(&self, session: DeviceId, packet: &[u8]) -> crate::Result<Arrival> {
         if packet.len() > limits::MAX_PACKET {
-            return Ok(Inbound::TooLong { len: packet.len(), limit: limits::MAX_PACKET });
+            let verdict = Inbound::TooLong { len: packet.len(), limit: limits::MAX_PACKET };
+            return Ok(Arrival { verdict, filtered: false, answer: None });
         }
 
         let verdict = self.tunnel().inbound(session, packet);
-        if verdict.is_accepted() {
+        if !verdict.is_accepted() {
+            return Ok(Arrival { verdict, filtered: false, answer: None });
+        }
+        let now = self.now();
+        match self.gate(|gate| gate.inbound(session, packet, now)) {
             // The only write in this function, and it needs a device — so with
             // the tunnel down nothing reaches the machine by construction rather
             // than by a check somebody has to remember.
-            let device = self.device().await?;
-            device.deliver(packet).await.map_err(|cause| crate::Error::Refused {
-                cause: format!("the machine would not take a packet: {cause}"),
-            })?;
+            Verdict::Pass => {
+                self.deliver(packet).await?;
+                Ok(Arrival { verdict, filtered: false, answer: None })
+            }
+            Verdict::Drop => Ok(Arrival { verdict, filtered: true, answer: None }),
+            Verdict::Refuse(answer) => {
+                Ok(Arrival { verdict, filtered: true, answer: Some(answer) })
+            }
         }
-        Ok(verdict)
     }
 
     /// The next packet the machine wants to send, and where it goes.
@@ -220,7 +329,13 @@ impl Gateway {
         };
 
         match router.route(destination) {
-            Some(device) => Departure::To { device, packet },
+            Some(device) => {
+                // Shown to the gate as it leaves, so it follows what this
+                // machine opens and how far each connection has gone.
+                let now = self.now();
+                self.gate(|gate| gate.outbound(device, &packet, now));
+                Departure::To { device, packet }
+            }
             None => Departure::Unreachable { destination },
         }
     }
@@ -329,7 +444,7 @@ mod tests {
         let huge = packet(theirs, theirs, limits::MAX_PACKET.saturating_add(1));
         let outcome = gateway.inbound(peer, &huge).await.expect("no delivery");
 
-        match outcome {
+        match outcome.verdict {
             Inbound::TooLong { len, limit } => {
                 assert_eq!(limit, limits::MAX_PACKET);
                 assert!(len > limit);
@@ -547,6 +662,72 @@ mod tests {
         assert!(gateway.detach().await, "there was a device");
         assert!(!gateway.is_up().await);
         assert!(!gateway.detach().await, "and detaching twice is not a second one");
+    }
+
+    /// An IPv6 packet from `source` to `destination` carrying a TCP segment.
+    fn tcp6(
+        source: Ipv6Addr,
+        destination: Ipv6Addr,
+        ports: (u16, u16),
+        seq: u32,
+        ack: u32,
+        flags: u8,
+    ) -> Vec<u8> {
+        let mut segment = Vec::new();
+        segment.extend_from_slice(&ports.0.to_be_bytes());
+        segment.extend_from_slice(&ports.1.to_be_bytes());
+        segment.extend_from_slice(&seq.to_be_bytes());
+        segment.extend_from_slice(&ack.to_be_bytes());
+        segment.extend_from_slice(&[5 << 4, flags, 0xff, 0xff, 0, 0, 0, 0]);
+        let mut out = vec![0x60, 0, 0, 0, 0, 20, 6, 64];
+        out.extend_from_slice(&source.octets());
+        out.extend_from_slice(&destination.octets());
+        out.extend_from_slice(&segment);
+        out
+    }
+
+    /// **The access policy, after the address rule** (`access-control`): an
+    /// opening the policy refuses reaches the machine by no path and is
+    /// answered; one it allows reaches it; narrowing the policy resets what it
+    /// no longer allows, the machine's end through the one delivery path.
+    #[tokio::test]
+    async fn the_policy_filters_openings_and_cuts_what_it_narrows() {
+        let (gateway, machine) = gateway().await;
+        let peer = device(1);
+        let theirs = gateway.tunnel().address_of(&peer);
+        let here = gateway.tunnel().own_address();
+        let allowance = |ports: &[u16]| roster::policy::Allowance {
+            all: false,
+            any: true,
+            tcp: ports.iter().map(|port| (*port, *port)).collect(),
+            udp: Vec::new(),
+        };
+        assert!(gateway.allow(peer, allowance(&[1883])).is_empty());
+
+        let refused = gateway.inbound(peer, &tcp6(theirs, here, (40_000, 22), 1, 0, 0x02)).await;
+        let refused = refused.expect("judged");
+        assert!(refused.filtered && !refused.is_accepted());
+        assert!(refused.answer.is_some(), "answered, so the opener hears at once");
+        assert!(machine.delivered().await.is_empty(), "the refused opening reached nothing");
+
+        let opening = tcp6(theirs, here, (40_000, 1883), 100, 0, 0x02);
+        assert!(gateway.inbound(peer, &opening).await.expect("judged").is_accepted());
+        let cuts = gateway.allow(peer, allowance(&[]));
+        assert_eq!(cuts.len(), 1, "the connection the narrowed policy refuses");
+        let cut = cuts.first().expect("one cut");
+        gateway.cut(cut).await.expect("delivered");
+        let delivered = machine.delivered().await;
+        assert_eq!(delivered.len(), 2, "the opening, then the reset");
+        assert_eq!(delivered.last(), Some(&cut.to_host));
+
+        gateway.no_policy();
+        assert!(
+            gateway
+                .inbound(peer, &tcp6(theirs, here, (40_001, 22), 1, 0, 0x02))
+                .await
+                .expect("judged")
+                .is_accepted()
+        );
     }
 
     /// `tunnel` decides what a packet may claim. A second check here is how two

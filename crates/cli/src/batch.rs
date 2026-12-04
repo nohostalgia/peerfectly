@@ -610,6 +610,44 @@ fn operation(core: &OperationCore, network: &str, asked: &Command) -> Described 
                 "each will reach the devices in {network}, and those devices will reach it"
             ),
         },
+        // Read off the bytes, each group with every entry, so what is signed
+        // is what is said.
+        OperationBody::SetPolicy(change) => {
+            let leaves: Vec<String> = change
+                .leaves()
+                .iter()
+                .map(|(group, leaf)| match leaf {
+                    None => format!("nobody may open towards `{}`", group.as_str()),
+                    Some(leaf) => {
+                        let entries: Vec<String> = leaf
+                            .entries()
+                            .iter()
+                            .map(|entry| {
+                                let text = daemon::policing::EntryText::of(entry);
+                                let same = if text.same.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" with the same {}", text.same.join(","))
+                                };
+                                let ports = if text.ports.is_empty() {
+                                    "everything".to_owned()
+                                } else {
+                                    text.ports.join(", ")
+                                };
+                                format!("{}{same}: {ports}", text.from)
+                            })
+                            .collect();
+                        format!("towards `{}`, {}", group.as_str(), entries.join("; "))
+                    }
+                })
+                .collect();
+            Described {
+                act: format!("set who may open what in {network}: {}", leaves.join(" | ")),
+                consequence: "each device applies it to what is opened towards it, and cuts what \
+                              it no longer allows"
+                    .to_owned(),
+            }
+        }
     }
 }
 

@@ -460,6 +460,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "light-node"
+version = "0.7.0"
+dependencies = [
+ "blake3",
+ "roster",
+ "roster-sync",
+ "transport-wire",
+ "tunnel",
+]
+
+[[package]]
 name = "local-discovery"
 version = "0.7.0"
 dependencies = [
@@ -532,6 +543,7 @@ version = "0.0.0"
 dependencies = [
  "enrollment",
  "libfuzzer-sys",
+ "light-node",
  "local-discovery",
  "roster",
  "roster-sync",
@@ -874,6 +886,17 @@ dependencies = [
 [[package]]
 name = "transport-wire"
 version = "0.7.0"
+
+[[package]]
+name = "tunnel"
+version = "0.7.0"
+dependencies = [
+ "async-trait",
+ "blake3",
+ "roster",
+ "tokio",
+ "transport",
+]
 
 [[package]]
 name = "typenum"

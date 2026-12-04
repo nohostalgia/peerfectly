@@ -85,6 +85,8 @@ pub(crate) mod neighbours;
 pub mod networks;
 pub mod node;
 pub(crate) mod notices;
+pub mod policing;
+pub mod policy_store;
 pub mod relay;
 pub(crate) mod renaming;
 pub mod resolving;
@@ -174,6 +176,10 @@ mod surface {
         "machine",
         "networks",
         "node",
+        "policing",
+        // A desktop light member's store of policy leaves, which the light
+        // engine's tests open as the daemon does.
+        "policy_store",
         "relay",
         "resolving",
         "revoking",

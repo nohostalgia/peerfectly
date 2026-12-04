@@ -263,7 +263,18 @@ impl LightView {
         if root.network != self.network {
             return RootOutcome::Refused(RootRefusal::ForeignNetwork);
         }
-        if self.position(&root.root).is_some() || self.is_aside(&root.root) {
+        // Known: the root the chain stands on, or one set aside. A state the
+        // chain passed through before is not known when the root offered
+        // follows the current one: the network came back to it (a rule
+        // removed and put back, a group taken and given again), and the root
+        // that says so is newer than the one this member stands on. Taken as
+        // known, it left a board on the state in between (C3, 2026-12-03).
+        let follows_current =
+            root.previous.iter().any(|previous| Some(*previous) == self.current());
+        if self.current() == Some(root.root)
+            || self.is_aside(&root.root)
+            || (self.position(&root.root).is_some() && !follows_current)
+        {
             return RootOutcome::AlreadyKnown;
         }
         // The root its signer is proved in must be one this member remembers,
@@ -564,8 +575,9 @@ impl LightView {
         self.keep_to_budget();
     }
 
-    /// Where a root sits on the chain, if it is remembered.
+    /// Where a root sits on the chain, if it is remembered: the latest place,
+    /// where the network came back to a state it held before.
     fn position(&self, root: &Hash) -> Option<usize> {
-        self.chain.iter().position(|remembered| remembered.root == *root)
+        self.chain.iter().rposition(|remembered| remembered.root == *root)
     }
 }

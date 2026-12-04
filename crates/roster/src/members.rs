@@ -238,6 +238,9 @@ pub struct Layer {
     batch: OperationId,
     mode: Mode,
     groups: Vec<Group>,
+    /// The capabilities every device of the lot declares, as its header says
+    /// (`access-control` D16).
+    capabilities: Vec<crate::types::Capability>,
     held: Held,
     /// The trees this layer was laid over, with what it left out, and the tree
     /// that made.
@@ -363,11 +366,20 @@ impl Layer {
         Self::with_held(batch, mode, groups, Held::Stored { store, entries, count })
     }
 
+    /// The same layer, its devices declaring `capabilities`: what the lot's
+    /// header declares for every one of them.
+    #[must_use]
+    pub fn with_capabilities(mut self, capabilities: Vec<crate::types::Capability>) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
     fn with_held(batch: OperationId, mode: Mode, groups: Vec<Group>, held: Held) -> Self {
         Self {
             batch,
             mode,
             groups,
+            capabilities: Vec::new(),
             held,
             trees: Mutex::new(Vec::new()),
             skipped: Mutex::new(Vec::new()),
@@ -744,7 +756,8 @@ impl Layer {
 
     /// The leaf derivation gives a board nothing else names: its entry's keys
     /// and name, a member and not a founder, admitted by the batch, with the
-    /// batch's mode and groups and its entry's address.
+    /// batch's mode, groups and capabilities and its entry's address: the
+    /// leaf `BatchEntry::admitted_spec` makes.
     fn leaf_of(&self, device: DeviceId, entry: &BatchEntry) -> Arc<DeviceLeaf> {
         Arc::new(DeviceLeaf {
             record: DeviceRecord {
@@ -753,7 +766,7 @@ impl Layer {
                 name: entry.name.clone(),
                 role: Role::Member,
                 added_by: self.batch,
-                capabilities: Vec::new(),
+                capabilities: self.capabilities.clone(),
             },
             settings: DeviceSettings::new(self.mode, self.groups.clone(), entry.ipv4, None)
                 .unwrap_or_default(),

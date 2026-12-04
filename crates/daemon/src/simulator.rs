@@ -157,6 +157,9 @@ fn full_answers(full: &Full, question: &[u8]) -> Option<Vec<u8>> {
             &roster.roots_after(since),
             crate::lookup::MAX_ROOTS_ANSWER,
         ),
+        crate::lookup::Query::Policy { root, group, from } => {
+            crate::lookup::policy_piece(roster, root, group, *from)
+        }
         other => roster
             .state()
             .ok()

@@ -127,52 +127,6 @@ struct Dial {
     answer: oneshot::Sender<Answer>,
 }
 
-/// What the access policy is decided from, kept beside the sessions so the
-/// handshake, which cannot wait, reads it at once.
-#[derive(Default)]
-struct Policy {
-    /// The founder's peer, which the access policy does not apply to: a
-    /// founder session carries the roster and nothing the policy governs.
-    founder: Option<DeviceId>,
-    /// The network's rules; none lets everyone reach everyone.
-    rules: Vec<roster::parameters::Rule>,
-    /// This device's own groups.
-    own: Vec<roster::leaf::Group>,
-    /// Every member's groups, for a node holding a roster.
-    groups: HashMap<DeviceId, Vec<roster::leaf::Group>>,
-}
-
-impl Policy {
-    /// What a roster state says.
-    fn of_state(state: &RosterState, own: &DeviceId) -> Self {
-        Self {
-            founder: Some(transport::auth::founder_peer(state)),
-            rules: state.params.policy.clone(),
-            own: state.settings_of(own).groups,
-            groups: state
-                .devices
-                .iter()
-                .map(|(device, leaf)| (device, leaf.settings.groups.clone()))
-                .collect(),
-        }
-    }
-
-    /// Whether `initiator`, with `shown` as its leaf where this node holds no
-    /// roster, may open a session to this device.
-    fn allows(&self, initiator: &DeviceId, shown: &[u8]) -> bool {
-        if self.rules.is_empty() || self.founder.as_ref() == Some(initiator) {
-            return true;
-        }
-        let groups = match self.groups.get(initiator) {
-            Some(groups) => groups.clone(),
-            None => roster::membership::Shown::from_bytes(shown)
-                .map(|shown| shown.leaf.settings.groups)
-                .unwrap_or_default(),
-        };
-        roster::parameters::allows(&self.rules, &groups, &self.own)
-    }
-}
-
 /// What the transport and its tasks share.
 struct Shared {
     node: Node,
@@ -201,10 +155,6 @@ struct Shared {
     answered: std::sync::Mutex<HashSet<SessionId>>,
     /// Sessions this node does not hold whose sender was told so, and when.
     unknown: std::sync::Mutex<HashMap<SessionId, tokio::time::Instant>>,
-    /// The access policy, and the groups it is decided over.
-    policy: std::sync::RwLock<Policy>,
-    /// This device.
-    own: DeviceId,
     sessions: std::sync::Mutex<HashMap<SessionId, Arc<Live>>>,
     accepted_from: std::sync::Mutex<HashMap<PeerId, SessionId>>,
     dials: std::sync::Mutex<HashMap<SessionId, Dial>>,
@@ -428,8 +378,6 @@ impl ConvessoTransport {
             members,
             state: Mutex::new(state.clone()),
             evidence: std::sync::Mutex::new(Vec::new()),
-            policy: std::sync::RwLock::new(Policy::of_state(&state, &identity.device_id())),
-            own: identity.device_id(),
             judge,
             catching: std::sync::RwLock::new(None),
             roots: std::sync::RwLock::new(None),
@@ -713,13 +661,6 @@ impl Transport for ConvessoTransport {
     }
 
     fn update_evidence(&self, evidence: Vec<u8>) {
-        // A node holding no roster knows its own groups from its own leaf.
-        if self.shared.judge.is_some()
-            && let Ok(shown) = roster::membership::Shown::from_bytes(&evidence)
-            && let Ok(mut policy) = self.shared.policy.write()
-        {
-            policy.own = shown.leaf.settings.groups;
-        }
         if let Ok(mut held) = self.shared.evidence.lock() {
             *held = evidence;
         }
@@ -742,10 +683,6 @@ impl Transport for ConvessoTransport {
                 live.shut(Error::ClosedOnMembershipLoss);
                 let close = Frame::Close { id: live.id, reason: Reason::MembershipLost };
                 shared.outbound.send(Out::Message(live.address, close.encode()));
-            } else if live.inbound() && !allowed(shared, &live.device(), &shown) {
-                live.shut(Error::NotAllowed);
-                let close = Frame::Close { id: live.id, reason: Reason::NotAllowed };
-                shared.outbound.send(Out::Message(live.address, close.encode()));
             }
         }
     }
@@ -753,17 +690,11 @@ impl Transport for ConvessoTransport {
     async fn update_state(&self, state: RosterState) {
         let shared = &self.shared;
         if shared.judge.is_some() {
-            // A node holding no roster is handed the parameters it uses: the
-            // policy among them. Its peers are judged by their evidence.
-            if let Ok(mut policy) = shared.policy.write() {
-                policy.rules = state.params.policy.clone();
-            }
+            // A node holding no roster is handed the parameters it uses. Its
+            // peers are judged by their evidence.
             *shared.state.lock().await = state;
             self.reconsider();
             return;
-        }
-        if let Ok(mut policy) = shared.policy.write() {
-            *policy = Policy::of_state(&state, &shared.own);
         }
         if let Ok(mut members) = shared.members.write() {
             *members = members.updated(&state);
@@ -777,19 +708,6 @@ impl Transport for ConvessoTransport {
                     .members
                     .read()
                     .is_ok_and(|members| members.member(&live.peer) == Some(live.device()));
-                if live.closure().is_none()
-                    && live.inbound()
-                    && transport::auth::is_member(&state, &live.device())
-                    && still
-                    && !allowed(shared, &live.device(), &live.evidence())
-                {
-                    // A changed policy closes what it no longer allows.
-                    live.shut(Error::NotAllowed);
-                    let close = Frame::Close { id: live.id, reason: Reason::NotAllowed };
-                    shared.outbound.send(Out::Message(live.address, close.encode()));
-                    leaving.insert(live.peer);
-                    continue;
-                }
                 let founders = transport::auth::is_founder_peer(&state, &live.device());
                 if live.closure().is_none()
                     && ((!transport::auth::is_member(&state, &live.device()) && !founders)
@@ -1241,11 +1159,6 @@ fn answer_dial(shared: &Shared, id: SessionId, peer: &PeerId, answer: Answer) {
     }
 }
 
-/// Whether the access policy lets `initiator` open a session to this device.
-fn allowed(shared: &Shared, initiator: &DeviceId, shown: &[u8]) -> bool {
-    shared.policy.read().is_ok_and(|policy| policy.allows(initiator, shown))
-}
-
 /// This node's evidence, as it stands.
 fn own_evidence(shared: &Shared) -> Vec<u8> {
     shared.evidence.lock().map(|held| held.clone()).unwrap_or_default()
@@ -1512,12 +1425,10 @@ fn opened(
         // A repeated `OPEN`: the first one is the session.
         return;
     }
-    // The receiver's check, once, as the session opens: the initiator's groups
-    // from the leaf it verified, against this device's own.
-    if !allowed(shared, &device, evidence) {
-        refuse(Reason::NotAllowed);
-        return;
-    }
+    // Membership is the whole of the check: the access policy governs the
+    // openings each device allows towards itself, never the session, which
+    // carries the roster, roots and revocations whatever it says
+    // (`access-control`).
     let live = Live::new(id, device, address, shared.context.clone(), Arc::clone(&shared.wire));
     live.set_evidence(evidence.to_vec());
     live.set_inbound();

@@ -1,9 +1,10 @@
 //! A network's parameters as leaves of the state tree, one per parameter.
 //!
 //! Each parameter is a leaf of its own so that it can be proved, fetched and
-//! changed on its own: a light member fetches the anchor list or the access
-//! policy without the rest, and two admins changing different parameters at
-//! once both take effect.
+//! changed on its own: a light member fetches the anchor list without the
+//! rest, and two admins changing different parameters at once both take
+//! effect. The access policy is the root of a tree of its own
+//! ([`crate::policy`]), so a member holding the parameters holds 32 bytes of it.
 //!
 //! # One spelling per value
 //!
@@ -22,7 +23,6 @@ use alloc::vec::Vec;
 use crate::cbor::{Reader, Writer};
 use crate::error::{Error, Result};
 use crate::id::DeviceId;
-use crate::leaf::Group;
 use crate::limits;
 use crate::merkle::{self, Hash};
 use crate::types::{Excluded, IPV4_RANGE_LEN, Ipv4Range, LEAVING_SCHEMA, Leaving, NetworkParams};
@@ -33,24 +33,11 @@ const POSITION_CONTEXT: &str = "peerfectly parameter position v1";
 /// The context a parameter's value is hashed under.
 const VALUE_CONTEXT: &str = "peerfectly parameter leaf v1";
 
-/// Canonical key order of a policy rule.
-pub const RULE_SCHEMA: &[&str] = &["to", "from"];
-
 /// Every parameter name this format knows.
 pub const PARAMETER_NAMES: &[&str] = &[
     "ipv4", "policy", "prefix", "relays", "suffix", "window", "anchors", "founder", "leaving",
     "excluded",
 ];
-
-/// A rule of the access policy: members of `from` may open sessions to
-/// members of `to`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Rule {
-    /// The group allowed to open the session.
-    pub from: Group,
-    /// The group it may be opened to.
-    pub to: Group,
-}
 
 /// One parameter, as a leaf of the state tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,8 +57,9 @@ pub enum Parameter {
     Leaving(Leaving),
     /// The anchors, sorted and without repeats.
     Anchors(Vec<DeviceId>),
-    /// The access policy's rules, sorted and without repeats.
-    Policy(Vec<Rule>),
+    /// The root of the access policy's tree, set only by `set_policy`
+    /// operations through the leaves they change.
+    Policy(Hash),
     /// The freshness window, in seconds.
     Window(u64),
     /// The blocks excluded from the network's IPv4 route, sorted and without
@@ -136,7 +124,9 @@ impl Parameter {
                 writer.key("until").u64(leaving.until);
             }
             Self::Anchors(anchors) => write_anchors(&mut writer, anchors),
-            Self::Policy(rules) => write_policy(&mut writer, rules),
+            Self::Policy(root) => {
+                writer.bytes(root);
+            }
             Self::Excluded(excluded) => write_excluded(&mut writer, excluded),
             Self::Window(seconds) => {
                 writer.u64(*seconds);
@@ -190,7 +180,9 @@ impl Parameter {
                 Self::Leaving(Leaving { relay, until })
             }
             "anchors" => Self::anchors(read_anchors(&mut reader)?)?,
-            "policy" => Self::policy(read_policy(&mut reader)?)?,
+            "policy" => Self::Policy(
+                Hash::try_from(reader.fixed_bytes(32)?).map_err(|_| Error::IdentifierLength)?,
+            ),
             "window" => Self::window(reader.u64()?)?,
             "excluded" => Self::excluded(read_excluded(&mut reader)?)?,
             _ => return Err(Error::UnknownField),
@@ -234,25 +226,6 @@ impl Parameter {
             return Err(Error::InvalidValue("repeated anchor"));
         }
         Ok(Self::Anchors(anchors))
-    }
-
-    /// The access policy, sorted, refusing an empty policy and excess.
-    ///
-    /// # Errors
-    ///
-    /// When it is empty, too long, or repeats a rule.
-    pub fn policy(mut rules: Vec<Rule>) -> Result<Self> {
-        if rules.is_empty() {
-            return Err(Error::InvalidValue("an empty policy is no policy, which has no leaf"));
-        }
-        if rules.len() > limits::MAX_POLICY_RULES {
-            return Err(Error::LimitExceeded("policy rules"));
-        }
-        rules.sort();
-        if !strictly_ascending(&rules) {
-            return Err(Error::InvalidValue("repeated policy rule"));
-        }
-        Ok(Self::Policy(rules))
     }
 
     /// The excluded blocks, sorted, refusing an empty list and excess.
@@ -333,33 +306,6 @@ pub(crate) fn read_excluded(reader: &mut Reader<'_>) -> Result<Vec<Excluded>> {
     Ok(excluded)
 }
 
-/// Writes an access policy.
-pub(crate) fn write_policy(writer: &mut Writer, rules: &[Rule]) {
-    writer.array(rules.len() as u64);
-    for rule in rules {
-        writer.map(2);
-        writer.key("to").str(rule.to.as_str());
-        writer.key("from").str(rule.from.as_str());
-    }
-}
-
-/// Reads an access policy, refusing one out of order or repeated.
-pub(crate) fn read_policy(reader: &mut Reader<'_>) -> Result<Vec<Rule>> {
-    let count = reader.array(limits::MAX_POLICY_RULES, "policy rules")?;
-    let mut rules = Vec::with_capacity(count);
-    for _ in 0..count {
-        let mut map = reader.map(RULE_SCHEMA)?;
-        let to = Group::new(map.key("to")?.str(limits::MAX_GROUP_LEN, "group name length")?)?;
-        let from = Group::new(map.key("from")?.str(limits::MAX_GROUP_LEN, "group name length")?)?;
-        map.finish()?;
-        rules.push(Rule { from, to });
-    }
-    if !strictly_ascending(&rules) {
-        return Err(Error::NonCanonical);
-    }
-    Ok(rules)
-}
-
 /// Whether every item is greater than the one before it.
 fn strictly_ascending<T: Ord>(items: &[T]) -> bool {
     items.windows(2).all(|pair| matches!(pair, [first, second] if first < second))
@@ -386,8 +332,8 @@ impl NetworkParams {
         if !self.anchors.is_empty() {
             leaves.push(Parameter::Anchors(self.anchors.clone()));
         }
-        if !self.policy.is_empty() {
-            leaves.push(Parameter::Policy(self.policy.clone()));
+        if let Some(policy) = &self.policy {
+            leaves.push(Parameter::Policy(policy.root()));
         }
         if !self.excluded.is_empty() {
             leaves.push(Parameter::Excluded(self.excluded.clone()));
@@ -425,7 +371,7 @@ impl NetworkParams {
         let mut relay = None;
         let mut leaving = None;
         let mut anchors = Vec::new();
-        let mut policy = Vec::new();
+        let mut policy = None;
         let mut excluded = Vec::new();
         for leaf in leaves {
             if seen.contains(&leaf.name()) {
@@ -441,7 +387,7 @@ impl NetworkParams {
                 Parameter::Relays(mut relays) => relay = relays.pop(),
                 Parameter::Leaving(value) => leaving = Some(value),
                 Parameter::Anchors(value) => anchors = value,
-                Parameter::Policy(value) => policy = value,
+                Parameter::Policy(root) => policy = Some(crate::policy::Policy::from_root(root)),
                 Parameter::Excluded(value) => excluded = value,
             }
         }
@@ -462,28 +408,12 @@ impl NetworkParams {
     }
 }
 
-/// Whether the access policy lets a member of `from` open a session to a member
-/// of `to`.
-///
-/// No policy lets everyone reach everyone. With one, a session is allowed only
-/// where a rule leads from one of the initiator's groups to one of the
-/// receiver's: a device in no group reaches nobody, and is reached by nobody.
-#[must_use]
-pub fn allows(policy: &[Rule], from: &[Group], to: &[Group]) -> bool {
-    policy.is_empty()
-        || policy.iter().any(|rule| from.contains(&rule.from) && to.contains(&rule.to))
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
     use crate::cbor::is_canonical_schema;
-
-    fn group(name: &str) -> Group {
-        Group::new(name).unwrap()
-    }
 
     fn params() -> NetworkParams {
         let mut params = NetworkParams::with_relay(
@@ -495,7 +425,7 @@ mod tests {
         )
         .unwrap();
         params.anchors = alloc::vec![DeviceId::from_bytes([3; 32]), DeviceId::from_bytes([9; 32])];
-        params.policy = alloc::vec![Rule { from: group("sensori"), to: group("controller") }];
+        params.policy = Some(crate::policy::Policy::from_root([4; 32]));
         params.excluded = alloc::vec![
             Excluded::new([100, 64, 9, 0], 24).unwrap(),
             Excluded::new([100, 64, 12, 7], 32).unwrap()
@@ -522,7 +452,6 @@ mod tests {
 
     #[test]
     fn the_schemas_are_canonical() {
-        assert!(is_canonical_schema(RULE_SCHEMA));
         assert!(is_canonical_schema(PARAMETER_NAMES));
     }
 
@@ -553,7 +482,7 @@ mod tests {
     fn defaults_have_no_leaf_and_no_second_spelling() {
         let mut plain = params();
         plain.anchors.clear();
-        plain.policy.clear();
+        plain.policy = None;
         let names: Vec<&str> = plain.leaves().iter().map(Parameter::name).collect();
         assert!(!names.contains(&"anchors"));
         assert!(!names.contains(&"policy"));
@@ -563,7 +492,7 @@ mod tests {
         writer.array(0);
         let empty = writer.finish();
         assert!(Parameter::decode("anchors", &empty).is_err());
-        assert!(Parameter::decode("policy", &empty).is_err());
+        assert!(Parameter::decode("policy", &empty).is_err(), "a root is 32 bytes");
         assert!(Parameter::decode("relays", &empty).is_err());
     }
 
@@ -609,8 +538,7 @@ mod tests {
     fn changing_one_parameter_changes_only_its_leaf() {
         let before = params();
         let mut after = before.clone();
-        after.policy.push(Rule { from: group("admin"), to: group("sensori") });
-        after.policy.sort();
+        after.policy = Some(crate::policy::Policy::from_root([5; 32]));
         let old = before.tree();
         let new = after.tree();
         assert_ne!(old.root(), new.root());

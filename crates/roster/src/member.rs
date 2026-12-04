@@ -81,6 +81,9 @@ pub struct LightMember {
     /// The admin that signed the latest root this member took: a full member,
     /// and the one it reaches first where it knows no anchor.
     contact: DeviceLeaf,
+    /// What became of the leaves of its own groups, last it tried; in memory
+    /// only. The leaves themselves are in its store (`policy::held`).
+    policy: Option<crate::policy::Taken>,
 }
 
 /// The signed root behind `bytes`, its signature checked against the key its
@@ -123,6 +126,7 @@ impl LightMember {
             own: Own::Admitted(own),
             params,
             peers: BTreeMap::new(),
+            policy: None,
         })
     }
 
@@ -163,6 +167,7 @@ impl LightMember {
             own: Own::Awaiting { device, keys },
             params,
             peers: BTreeMap::new(),
+            policy: None,
         })
     }
 
@@ -201,6 +206,66 @@ impl LightMember {
     #[must_use]
     pub const fn params(&self) -> &NetworkParams {
         &self.params
+    }
+
+    /// The groups this member is judged by, as its leaf carries them
+    /// (`leaf::judged_groups`).
+    #[must_use]
+    pub fn own_groups(&self) -> Vec<crate::leaf::Group> {
+        match &self.own {
+            Own::Admitted(own) => own.leaf.judged_groups(),
+            Own::Awaiting { .. } => Vec::new(),
+        }
+    }
+
+    /// The destinations whose leaves govern this member: its own groups', and
+    /// `*`'s (`access-control`).
+    #[must_use]
+    pub fn destinations(&self) -> Vec<crate::leaf::Group> {
+        let mut destinations = crate::policy::governing(&self.own_groups());
+        destinations.sort();
+        destinations.dedup();
+        destinations
+    }
+
+    /// What a store must hold for this member under its parameters: the
+    /// leaves of its destinations, proved against the policy root. `None`
+    /// where the network has no policy.
+    #[must_use]
+    pub fn policy_key(&self) -> Option<crate::policy::StoreKey> {
+        let root = self.params.policy.as_ref()?.root();
+        Some(crate::policy::StoreKey::new(root, &self.destinations()))
+    }
+
+    /// What became of the policy leaves, last this member tried; `None`
+    /// before it tried.
+    #[must_use]
+    pub const fn policy_taken(&self) -> Option<crate::policy::Taken> {
+        self.policy
+    }
+
+    /// Records what became of the policy leaves.
+    pub const fn set_policy_taken(&mut self, taken: crate::policy::Taken) {
+        self.policy = Some(taken);
+    }
+
+    /// What a peer carrying `opener` may open towards this member, from the
+    /// leaves in `store`: everything with no policy, nothing while the store
+    /// holds no leaves for this member's [`Self::policy_key`], or where what
+    /// matched cannot be held.
+    #[must_use]
+    pub fn allowance_for(
+        &self,
+        store: &mut dyn crate::policy::PolicyStore,
+        opener: &[crate::leaf::Group],
+    ) -> crate::policy::Allowance {
+        let Some(key) = self.policy_key() else {
+            return crate::policy::Allowance::everything();
+        };
+        if store.held() != Some(key) {
+            return crate::policy::Allowance::default();
+        }
+        crate::policy::allowance_from(store, opener, &self.own_groups()).unwrap_or_default()
     }
 
     /// The full member this one reaches first where it knows no anchor: the
@@ -513,7 +578,7 @@ impl LightMember {
         let network = NetworkId::decode(map.key("network")?)?;
         map.finish()?;
         reader.finish()?;
-        Ok(Self { network, own, view, params, peers, contact })
+        Ok(Self { network, own, view, params, peers, contact, policy: None })
     }
 }
 

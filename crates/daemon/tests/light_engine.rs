@@ -113,6 +113,9 @@ impl Network {
             Query::RootsAfter(since) => {
                 light_node::lookup::encode_roots(&self.roster.roots_after(since))
             }
+            Query::Policy { root, group, from } => {
+                daemon::lookup::policy_piece(&self.roster, root, group, *from)
+            }
             other => {
                 let state = self.roster.state().unwrap();
                 daemon::lookup::resolve(&state, other)
@@ -151,6 +154,22 @@ fn questions(outputs: &[Output]) -> Vec<(DeviceId, Query)> {
             _ => None,
         })
         .collect()
+}
+
+/// Answers every question the engine asks, and those its answers make it ask,
+/// until it asks none. How many it asked.
+fn answered_until_quiet(engine: &mut Engine, network: &Network, mut now: u64) -> usize {
+    let mut asked = 0;
+    loop {
+        let outputs = drained(engine);
+        let count = questions(&outputs).len();
+        if count == 0 {
+            return asked;
+        }
+        asked = asked.saturating_add(count);
+        answer_all(engine, network, &outputs, now);
+        now = now.saturating_add(1);
+    }
 }
 
 /// Answers every question among `outputs` as the network's full member does.
@@ -493,4 +512,203 @@ fn a_board_takes_no_leaf_naming_other_keys_than_it_made() {
     let evidence = network.roster.evidence_for(&board.device_id()).unwrap();
     assert!(member.renew(evidence).is_err(), "the leaf names a transport key it did not make");
     assert!(!member.is_admitted());
+}
+
+/// Found on a C3 (`access-control` D17): restarted while a root was signed, a
+/// board held the root before it, and the footing of a member on the new one
+/// was taken as unproved, and held. It catches up instead, with no new act.
+#[test]
+fn a_root_missed_while_restarting_is_caught_up_at_the_next_footing() {
+    use roster::leaf::Group;
+    use roster::policy::{Entry, PolicyChange, PolicyLeaf, Source, Taken};
+
+    let (mut network, members) = Network::founded(&["sensor"]);
+    let mut engine = Engine::new(network.light(&members[0]));
+    let held = engine.member().current().unwrap();
+    // Signed while the board was restarting: never pushed to it.
+    let entry = Entry::new(Source::parse("admin").unwrap(), vec![], vec![]).unwrap();
+    let leaf = PolicyLeaf::new(vec![entry]).unwrap();
+    network.act(OperationBody::SetPolicy(PolicyChange::one(Group::everyone(), Some(leaf))));
+    let _missed = network.root();
+
+    // Its first session asks the footing, which stands on the new root.
+    engine.session_opened(network.full(), 0);
+    let outputs = drained(&mut engine);
+    assert!(matches!(questions(&outputs).as_slice(), [(_, Query::Footing(_, None))]));
+    answer_all(&mut engine, &network, &outputs, 1);
+    let outputs = drained(&mut engine);
+    assert_eq!(
+        questions(&outputs),
+        vec![(network.full(), Query::RootsAfter(held))],
+        "the roots after its own, of the one that answered: {outputs:?}"
+    );
+    assert_eq!(
+        engine.member().policy_taken(),
+        Some(Taken::NoPolicy),
+        "the root before the policy, nothing of the new one taken"
+    );
+
+    // Caught up, it asks the footing again, whole, and takes it.
+    answer_all(&mut engine, &network, &outputs, 2);
+    let outputs = drained(&mut engine);
+    assert_ne!(engine.member().current(), Some(held), "caught up");
+    assert!(matches!(questions(&outputs).as_slice(), [(_, Query::Footing(_, None))]));
+    answer_all(&mut engine, &network, &outputs, 3);
+    // Then the leaves governing it, in pieces.
+    let pieces = answered_until_quiet(&mut engine, &network, 4);
+    assert!(pieces > 0, "the leaf of `*` asked");
+    assert!(matches!(engine.member().policy_taken(), Some(Taken::Held { .. })));
+    assert!(!engine.is_busy(), "nothing more owed");
+}
+
+/// A member behind this one has no roots to give: its footing is tried once
+/// more after asking, then the next member met is asked.
+#[test]
+fn a_footing_from_a_member_behind_is_tried_once_then_left_to_the_next() {
+    let (mut network, members) = Network::founded(&["sensor"]);
+    let sensor = members[0].device_id();
+    let behind = daemon::lookup::footing_of(&network.roster, &sensor, None, &|_| true);
+    let _newer = network.admit_another("lamp");
+    let mut engine = Engine::new(network.light(&members[0]));
+    let answer_behind = |engine: &mut Engine, outputs: &[Output], now| {
+        for output in outputs {
+            if let Output::Send { peer, channel: Channel::Lookup, body } = output
+                && let Some(Message::Request { id, query: Query::Footing(..) }) =
+                    Message::decode(body)
+            {
+                engine.lookup(
+                    *peer,
+                    &Message::Answer { id, evidence: behind.clone() }.encode(),
+                    now,
+                );
+            }
+        }
+    };
+
+    engine.session_opened(network.full(), 0);
+    let outputs = drained(&mut engine);
+    answer_behind(&mut engine, &outputs, 1);
+    let outputs = drained(&mut engine);
+    assert!(matches!(questions(&outputs).as_slice(), [(_, Query::RootsAfter(_))]));
+    answer_all(&mut engine, &network, &outputs, 2);
+    let outputs = drained(&mut engine);
+    assert!(matches!(questions(&outputs).as_slice(), [(_, Query::Footing(..))]));
+    answer_behind(&mut engine, &outputs, 3);
+    let outputs = drained(&mut engine);
+    assert!(questions(&outputs).is_empty(), "no third try: {outputs:?}");
+    assert!(!engine.is_busy());
+
+    // The next member met is asked.
+    engine.session_opened(DeviceId::from_bytes([7; 32]), 4);
+    assert!(matches!(questions(&drained(&mut engine)).as_slice(), [(_, Query::Footing(..))]));
+}
+
+/// A computer's light member keeps its leaves in a file, as the pieces they
+/// came as, and takes them again at start only where they still prove
+/// (`access-control` D16).
+#[test]
+fn a_computer_keeps_its_leaves_and_proves_them_again_at_start() {
+    use daemon::policy_store::FileStore;
+    use roster::leaf::Group;
+    use roster::policy::{Entry, PolicyChange, PolicyLeaf, PolicyStore, Source, Taken};
+
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("light.policy");
+    let (mut network, members) = Network::founded(&["laptop"]);
+    let entry = Entry::new(Source::parse("admin").unwrap(), vec![], vec![]).unwrap();
+    let leaf = PolicyLeaf::new(vec![entry]).unwrap();
+    network.act(OperationBody::SetPolicy(PolicyChange::one(Group::everyone(), Some(leaf))));
+    let _root = network.root();
+    let member = network.light(&members[0]);
+    let store = FileStore::open(&path, &member);
+    assert_eq!(store.held(), None, "nothing kept yet");
+    let mut engine = Engine::with_store(member.clone(), Box::new(store));
+    engine.session_opened(network.full(), 0);
+    answered_until_quiet(&mut engine, &network, 1);
+    assert!(matches!(engine.member().policy_taken(), Some(Taken::Held { .. })));
+
+    // Started again: the file's pieces prove, and are used at once.
+    let again = FileStore::open(&path, &member);
+    assert_eq!(again.held(), member.policy_key());
+    let engine = Engine::with_store(member.clone(), Box::new(again));
+    assert!(matches!(engine.member().policy_taken(), Some(Taken::Held { .. })));
+
+    // Altered, they are not.
+    let mut bytes = std::fs::read(&path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    std::fs::write(&path, &bytes).unwrap();
+    assert_eq!(FileStore::open(&path, &member).held(), None, "an altered file gives nothing");
+}
+
+/// A policy changed while the light member holds the leaves of the one before:
+/// the root pushed brings its footing, and the leaves are fetched again
+/// (`access-control` D16).
+#[test]
+fn a_policy_changed_is_fetched_again_once_its_root_is_pushed() {
+    use roster::leaf::Group;
+    use roster::policy::{Entry, PolicyChange, PolicyLeaf, Source, Taken};
+
+    let (mut network, members) = Network::founded(&["sensor"]);
+    let entry = |port: &str| {
+        Entry::new(Source::parse("admin").unwrap(), vec![], vec![port.parse().unwrap()]).unwrap()
+    };
+    let leaf = PolicyLeaf::new(vec![entry("tcp 80")]).unwrap();
+    network.act(OperationBody::SetPolicy(PolicyChange::one(Group::everyone(), Some(leaf))));
+    let _root = network.root();
+    let mut engine = Engine::new(network.light(&members[0]));
+    engine.session_opened(network.full(), 0);
+    answered_until_quiet(&mut engine, &network, 1);
+    let Some(Taken::Held { size: before, .. }) = engine.member().policy_taken() else { panic!() };
+
+    let leaf = PolicyLeaf::new(vec![entry("tcp 80"), entry("tcp 22")]).unwrap();
+    network.act(OperationBody::SetPolicy(PolicyChange::one(Group::everyone(), Some(leaf))));
+    let pushed = network.root();
+    engine.root_pushed(network.full(), &pushed, 100);
+    let asked = answered_until_quiet(&mut engine, &network, 101);
+    assert!(asked >= 3, "the footing, then the leaf's head and entries: {asked}");
+    let Some(Taken::Held { size: after, .. }) = engine.member().policy_taken() else { panic!() };
+    assert!(after > before, "{before} -> {after}");
+}
+
+/// Found on a C3: a rule taken out and put back brings the network back to a
+/// state it held before. The root that says so is newer than the one the
+/// board stands on, and is adopted, not taken as one already known: the board
+/// follows the network back, and fetches the leaves again.
+#[test]
+fn a_state_the_network_comes_back_to_is_followed() {
+    use roster::leaf::Group;
+    use roster::policy::{Entry, PolicyChange, PolicyLeaf, Source, Taken};
+
+    let (mut network, members) = Network::founded(&["sensor"]);
+    let entry = |port: &str| {
+        Entry::new(Source::parse("admin").unwrap(), vec![], vec![port.parse().unwrap()]).unwrap()
+    };
+    let narrow = || PolicyLeaf::new(vec![entry("tcp 80")]).unwrap();
+    let wide = || PolicyLeaf::new(vec![entry("tcp 80"), entry("tcp 22")]).unwrap();
+    let set = |network: &mut Network, leaf: PolicyLeaf| {
+        network.act(OperationBody::SetPolicy(PolicyChange::one(Group::everyone(), Some(leaf))));
+        network.root()
+    };
+    let _first = set(&mut network, narrow());
+    let mut engine = Engine::new(network.light(&members[0]));
+    engine.session_opened(network.full(), 0);
+    answered_until_quiet(&mut engine, &network, 1);
+    let held = |engine: &Engine| match engine.member().policy_taken() {
+        Some(Taken::Held { size, .. }) => size,
+        other => panic!("{other:?}"),
+    };
+    let narrow_size = held(&engine);
+    let at_first = engine.member().current();
+
+    // Widened, then narrowed back: the state, and its root's hash, as at first.
+    let widened = set(&mut network, wide());
+    engine.root_pushed(network.full(), &widened, 10);
+    answered_until_quiet(&mut engine, &network, 11);
+    assert!(held(&engine) > narrow_size, "the wider leaf");
+    let back = set(&mut network, narrow());
+    engine.root_pushed(network.full(), &back, 20);
+    answered_until_quiet(&mut engine, &network, 21);
+    assert_eq!(engine.member().current(), at_first, "the same state as at first");
+    assert_eq!(held(&engine), narrow_size, "and the narrower leaf held again");
 }

@@ -38,6 +38,9 @@ tokio = { workspace = true, features = ["io-util", "net"] }
 # keeps the protocol readable when it misbehaves.
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json.workspace = true
+# The access policy as a file a person edits (`policing`). Already in the
+# lockfile, through convesso's relay configuration.
+toml = "1.1.8"
 # Asking a relay container for its key over HTTPS, so nobody types 64
 # hexadecimal digits (`relay.rs`). `ring` rather than the default provider
 # because the default builds `aws-lc-rs`, which needs a C toolchain.

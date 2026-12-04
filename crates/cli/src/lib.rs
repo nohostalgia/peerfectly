@@ -29,6 +29,7 @@ use std::io;
 use daemon::control::{Command, KeyWanted, Outcome};
 
 mod batch;
+mod policy;
 pub mod words;
 
 /// How the command line reaches the daemon: one request out, one answer back.
@@ -216,6 +217,8 @@ const WORDS_WITH_ARGUMENTS: &[&str] = &[
     "route",
     "rename",
     "demote",
+    "groups",
+    "policy",
 ];
 
 /// Whether `--founder` was given: the act is signed with the founder's words
@@ -248,7 +251,9 @@ fn as_founder_where_asked(command: daemon::control::Command) -> daemon::control:
         | Command::SetIpv4Block { .. }
         | Command::GiveIpv4 { .. }
         | Command::Route { .. }
-        | Command::AdmitBatch { .. } => Command::AsFounder(Box::new(command)),
+        | Command::AdmitBatch { .. }
+        | Command::Groups { .. }
+        | Command::Policy { .. } => Command::AsFounder(Box::new(command)),
         other => other,
     }
 }
@@ -798,6 +803,33 @@ impl Cli<'_> {
                 }
             };
             return runtime.block_on(self.exposing(command));
+        }
+
+        // A network's access groups and policy: a change is shown before it is
+        // signed, and signed only once the person confirms what they saw.
+        if word == "groups" || word == "policy" {
+            let rest: Vec<String> = args().skip(2).collect();
+            let read_file = |path: &str| std::fs::read_to_string(path);
+            let asked = if word == "groups" {
+                policy::groups_from(&rest)
+            } else {
+                policy::policy_from(&rest, &read_file)
+            };
+            let asked = match asked {
+                Ok(asked) => asked,
+                Err(refusal) => {
+                    eprintln!("{refusal}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let runtime = match tokio::runtime::Runtime::new() {
+                Ok(runtime) => runtime,
+                Err(cause) => {
+                    eprintln!("could not start: {cause}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            return runtime.block_on(self.policing(asked));
         }
 
         // Moving a relay takes arguments and a person in the middle, like founding.
@@ -1369,6 +1401,159 @@ impl Cli<'_> {
             }
             Ok(_) => ExitCode::SUCCESS,
         }
+    }
+
+    /// Groups and the access policy: shown, exported, or changed after the
+    /// person confirms the preview the daemon made.
+    async fn policing(&self, asked: policy::Asked) -> std::process::ExitCode {
+        use std::io::IsTerminal as _;
+        use std::process::ExitCode;
+
+        use daemon::control::{Command, Outcome};
+
+        // A change needs an administrator, as every other act does; reading
+        // needs nobody.
+        if let policy::Asked::Change { command, .. } = &asked
+            && command.needs_an_administrator()
+            && !(self.extras.administrator)()
+        {
+            eprintln!(
+                "this change needs {}. Nothing was asked of the daemon.",
+                self.extras.privileged
+            );
+            return ExitCode::FAILURE;
+        }
+
+        match asked {
+            policy::Asked::List { network } => self.groups_listed(network).await,
+            policy::Asked::Show(command) => match self.channel.ask(command.clone()).await {
+                Ok(Outcome::PolicyShown(shown)) => {
+                    print!("{}", policy::policy_shown(&shown));
+                    ExitCode::SUCCESS
+                }
+                Ok(Outcome::GroupsShown { device, groups }) => {
+                    if groups.is_empty() {
+                        println!("{device} carries no group.");
+                    } else {
+                        println!("{device} carries {}.", groups.join(", "));
+                    }
+                    ExitCode::SUCCESS
+                }
+                Ok(Outcome::AllowedShown { device, allowed }) => {
+                    println!("{device} may open towards this device: {allowed}.");
+                    ExitCode::SUCCESS
+                }
+                answer => self.shown(&command, answer),
+            },
+            policy::Asked::Export { command, file } => {
+                match self.channel.ask(command.clone()).await {
+                    Ok(Outcome::PolicyShown(shown)) => match file {
+                        None => {
+                            print!("{}", shown.file);
+                            ExitCode::SUCCESS
+                        }
+                        Some(path) => match std::fs::write(&path, &shown.file) {
+                            Ok(()) => {
+                                println!("written to {path}.");
+                                ExitCode::SUCCESS
+                            }
+                            Err(cause) => {
+                                eprintln!("{path} could not be written: {cause}");
+                                ExitCode::FAILURE
+                            }
+                        },
+                    },
+                    answer => self.shown(&command, answer),
+                }
+            }
+            policy::Asked::Change { command, yes } => {
+                let preview = match self.channel.ask(command.clone()).await {
+                    Ok(Outcome::PolicyPreview(preview)) => preview,
+                    answer => return self.shown(&command, answer),
+                };
+                print!("{}", policy::preview_shown(&preview));
+                // A person asked where there is one; `--yes` only where there
+                // is none, and the preview is printed either way.
+                let agreed = if std::io::stdin().is_terminal() {
+                    print!("Sign it? [yes/no] ");
+                    said_yes()
+                } else if yes {
+                    true
+                } else {
+                    eprintln!(
+                        "nothing was signed: there is no terminal to confirm at; pass --yes."
+                    );
+                    return ExitCode::FAILURE;
+                };
+                if !agreed {
+                    eprintln!("nothing was signed.");
+                    return ExitCode::FAILURE;
+                }
+                let confirmed = policy::confirmed(&command, &preview.against);
+                let answer = self.ask_and_sign(confirmed.clone()).await;
+                let _: &Command = &confirmed;
+                self.shown(&confirmed, answer)
+            }
+        }
+    }
+
+    /// `groups ls`: every device of each network asked about, with its groups,
+    /// read a page of `peers` at a time, then every group with its devices.
+    async fn groups_listed(&self, network: Option<String>) -> std::process::ExitCode {
+        use std::process::ExitCode;
+
+        use daemon::control::{Command, Outcome};
+
+        let asked = Command::Peers { network: network.clone(), after: None };
+        let report = match self.channel.ask(asked.clone()).await {
+            Ok(Outcome::Reported(report)) => report,
+            answer => return self.shown(&asked, answer),
+        };
+        let held = report
+            .networks
+            .iter()
+            .filter(|held| network.as_deref().is_none_or(|name| held.label == name));
+        for held in held {
+            let mut listing = policy::Listing::default();
+            println!("{}", held.label);
+            let own = held.name.as_deref().unwrap_or(held.id.as_str());
+            print!("{}", listing.row(&format!("{own} (this device)"), held.admin, &held.groups));
+            for peer in &held.peers {
+                print!("{}", listing.row(&peer.name, peer.admin, &peer.groups));
+            }
+            let mut after = held.peers_after.clone();
+            while let Some(from) = after {
+                let page = Command::Peers { network: Some(held.label.clone()), after: Some(from) };
+                match self.channel.ask(page).await {
+                    Ok(Outcome::Peers(page)) => {
+                        for peer in &page.peers {
+                            print!("{}", listing.row(&peer.name, peer.admin, &peer.groups));
+                        }
+                        after = page.after;
+                    }
+                    Ok(Outcome::Failed { message, .. }) => {
+                        eprintln!(
+                            "the rest of `{}`'s devices could not be read: {message}",
+                            held.label
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                    Ok(_) => {
+                        eprintln!("the rest of `{}`'s devices could not be read", held.label);
+                        return ExitCode::FAILURE;
+                    }
+                    Err(cause) => {
+                        eprintln!(
+                            "the rest of `{}`'s devices could not be read: {cause}",
+                            held.label
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            print!("{}", listing.by_group());
+        }
+        ExitCode::SUCCESS
     }
 
     /// Sends a command, and answers any signatures it turns out to need.
@@ -2037,8 +2222,8 @@ const HISTORY_USAGE: &str = "peerfectly history [<network>] [--by <device> | --b
 /// What `--founder` does, said once below the commands it applies to.
 const AS_FOUNDER_USAGE: &str =
     "  --founder, after revoke, demote, rename, approve, invite, admit, relay, set-anchors,
-    ipv4 or route, signs with the founder's words instead of this device's key, from any
-    device holding the network: an admin, a member, or one the network revoked";
+    ipv4, route, groups or policy, signs with the founder's words instead of this device's
+    key, from any device holding the network: an admin, a member, or one the network revoked";
 
 /// The person's answer where a recovery would give this device a name
 /// another device answers to: the recovery to send again, or `None` where they
@@ -2731,6 +2916,8 @@ fn usage(privileged: &str) -> String {
         FORGET_USAGE,
         Command::RELAY_USAGE,
         Command::SET_ANCHORS_USAGE,
+        policy::GROUPS_USAGE,
+        policy::POLICY_USAGE,
         Command::IPV4_USAGE,
         Command::ROUTE_USAGE,
         "peerfectly expose <network> tcp|udp <port>",

@@ -313,6 +313,8 @@ pub enum Act {
         /// The label the batch carries, as written by whoever signed it.
         label: String,
     },
+    /// Changes who may open towards the members of these groups.
+    SetsPolicy(Vec<String>),
 }
 
 impl Act {
@@ -343,6 +345,11 @@ impl fmt::Display for Act {
             Self::ChangesSettings(device) => write!(f, "a change to the settings of {device}"),
             Self::AdmitsBatch { count, label } => {
                 write!(f, "admission of a batch of {count} devices ({})", shown(label))
+            }
+            Self::SetsPolicy(groups) => {
+                let groups: Vec<String> =
+                    groups.iter().map(|group| shown(group).to_string()).collect();
+                write!(f, "a change to who may open towards {}", groups.join(", "))
             }
         }
     }
@@ -440,6 +447,54 @@ pub struct Peer {
     /// demote. Written only when it is one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub admin: bool,
+    /// The access groups it carries (`access-control`). Written only when it
+    /// carries any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+    /// For a light member, the bytes of policy leaves it declared it keeps,
+    /// 0 for none (`access-control` D16). Written only for a light member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_room: Option<u64>,
+}
+
+/// A network's access policy as [`Outcome::PolicyShown`] carries it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyShown {
+    /// What this device calls the network.
+    pub network: String,
+    /// Each destination group's entries, by group.
+    pub leaves: Vec<PolicyLeafShown>,
+    /// The same as a file, to export or edit and apply.
+    pub file: String,
+}
+
+/// One destination group's entries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyLeafShown {
+    /// The destination group.
+    pub group: String,
+    /// Who may open towards it.
+    pub entries: Vec<crate::policing::EntryText>,
+}
+
+/// What a change would do, as [`Outcome::PolicyPreview`] carries it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyPreview {
+    /// What this device calls the network.
+    pub network: String,
+    /// The change, in words.
+    pub change: String,
+    /// Every pair of classes whose allowance changes.
+    pub lines: Vec<crate::policing::PreviewLine>,
+    /// How many acts it signs: one, unless the change is larger than an
+    /// operation carries.
+    pub acts: usize,
+    /// Whether it is the network's first policy: a device that has not been
+    /// updated then stops receiving the roster until it is.
+    pub first: bool,
+    /// The root of the state the preview was made against, hex: sent back to
+    /// confirm, so what is signed is what the person saw, or nothing.
+    pub against: String,
 }
 
 /// A device this device holds as revoked.
@@ -651,6 +706,13 @@ pub struct Network {
     /// not bind on a device cut off from the network (F-27).
     #[serde(default)]
     pub windowless: bool,
+    /// Whether the network has an access policy: who may open towards whom is
+    /// then limited (`access-control`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub policy: bool,
+    /// This device's own access groups.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
     /// The network's IPv4 block, `a.b.c.d/len`, once the parameters are known:
     /// every device's address is its base plus the device's offset.
     #[serde(default)]
@@ -1341,6 +1403,8 @@ impl Command {
             | Self::SetIpv4Block { network, .. }
             | Self::GiveIpv4 { network, .. }
             | Self::Route { network, .. }
+            | Self::Groups { network, .. }
+            | Self::Policy { network, .. }
             | Self::ChangeRelay { network, .. } => Needs::TheOwnerOf(network.clone()),
             Self::Expose { network, .. } | Self::Unexpose { network, .. } => {
                 Needs::TheOwnerOfAsAdministrator(network.clone())
@@ -1888,6 +1952,41 @@ pub enum Command {
         anchors: Vec<Target>,
     },
 
+    /// Show a device's access groups, or set them as an admin
+    /// (`access-control`).
+    ///
+    /// Setting them answers [`Outcome::PolicyPreview`] first, with nothing
+    /// signed: who would gain or lose what. Sent again with `confirm`, it signs.
+    Groups {
+        /// Which network, or `None` when only one could be meant.
+        network: Option<String>,
+        /// The device, by the name it answers to.
+        device: Target,
+        /// The groups to give it; `None` shows them. Empty takes them all.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        set: Option<Vec<String>>,
+        /// The root the preview a person confirmed was made against
+        /// ([`PolicyPreview::against`]); `None` asks for the preview.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm: Option<String>,
+    },
+
+    /// The network's access policy: shown, changed, or replaced from a file
+    /// (`access-control`).
+    ///
+    /// A change answers [`Outcome::PolicyPreview`] first, with nothing signed.
+    /// Sent again with `confirm`, it signs.
+    Policy {
+        /// Which network, or `None` when only one could be meant.
+        network: Option<String>,
+        /// What to do.
+        action: PolicyAction,
+        /// The root the preview a person confirmed was made against
+        /// ([`PolicyPreview::against`]); `None` asks for the preview.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm: Option<String>,
+    },
+
     /// Move or resize a network's IPv4 block, as its admin.
     ///
     /// One change of its parameters: every device keeps its offset and holds
@@ -2024,6 +2123,37 @@ pub enum Command {
     NotSigned {
         /// The pending request being abandoned.
         id: String,
+    },
+}
+
+/// What a [`Command::Policy`] does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PolicyAction {
+    /// The policy, and the same as a file.
+    Show,
+    /// Adds an entry to a destination group's leaf.
+    Add {
+        /// The destination group.
+        group: String,
+        /// The entry.
+        entry: crate::policing::EntryText,
+    },
+    /// Removes an entry from a destination group's leaf.
+    Remove {
+        /// The destination group.
+        group: String,
+        /// The entry, as written when it was added.
+        entry: crate::policing::EntryText,
+    },
+    /// Replaces the whole policy with a file's.
+    Apply {
+        /// The file's text.
+        file: String,
+    },
+    /// What a device may open towards this one.
+    Allowed {
+        /// The device, by the name it answers to.
+        device: Target,
     },
 }
 
@@ -2527,8 +2657,13 @@ impl Command {
             | Self::History { .. }
             | Self::Waiting
             | Self::Up { .. }
-            | Self::Down { .. } => false,
+            | Self::Down { .. }
+            // Reading a device's groups, or the policy, as reading `peers`.
+            | Self::Groups { set: None, .. }
+            | Self::Policy { action: PolicyAction::Show | PolicyAction::Allowed { .. }, .. } => false,
             Self::Stop
+            | Self::Groups { .. }
+            | Self::Policy { .. }
             | Self::Invite { .. }
             | Self::Withdraw { .. }
             | Self::Approve { .. }
@@ -2577,6 +2712,9 @@ impl Command {
             Err(_) if word == "history" => {
                 Self::History { network: None, by: None }.needs_an_administrator()
             }
+            // Reading groups or the policy needs nobody; a change is refused by
+            // the command it reads as, once its words are read.
+            Err(_) if word == "groups" || word == "policy" => false,
             Err(_) => true,
         }
     }
@@ -2673,6 +2811,12 @@ impl Command {
             Self::Rename { network, .. } => ("rename", network.as_deref()),
             Self::Demote { network, .. } => ("demote", network.as_deref()),
             Self::SetAnchors { network, .. } => ("set-anchors", network.as_deref()),
+            Self::Groups { set: None, .. }
+            | Self::Policy { action: PolicyAction::Show | PolicyAction::Allowed { .. }, .. } => {
+                return None;
+            }
+            Self::Groups { network, .. } => ("groups", network.as_deref()),
+            Self::Policy { network, .. } => ("policy", network.as_deref()),
             Self::SetIpv4Block { network, .. } => ("ipv4 block", network.as_deref()),
             Self::GiveIpv4 { network, .. } => ("ipv4 give", network.as_deref()),
             Self::Route { network, include: false, .. } => ("route exclude", network.as_deref()),
@@ -2715,6 +2859,10 @@ impl Outcome {
             Self::BatchReview { .. } => "batch review",
             Self::Staged { .. } => "staged",
             Self::Exposed { .. } => "exposed",
+            Self::PolicyShown(_) => "policy",
+            Self::PolicyPreview(_) => "policy preview",
+            Self::GroupsShown { .. } => "groups",
+            Self::AllowedShown { .. } => "allowed",
             Self::Failed { .. } => "failed",
         }
     }
@@ -2831,6 +2979,10 @@ pub struct BatchDevice {
     pub transport: String,
     /// Its attestation key: every member holds one.
     pub attestation: String,
+    /// The bytes of policy leaves it keeps, as it said on its cable; none
+    /// where it said nothing (`access-control` D16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_room: Option<u64>,
 }
 
 /// What a board provisioned before its admission starts from: all of it public,
@@ -3090,6 +3242,29 @@ pub enum Outcome {
         moving: Option<String>,
     },
 
+    /// A network's access policy, entry by entry and as a file.
+    PolicyShown(PolicyShown),
+
+    /// What a change of groups or of the policy would do, with nothing signed:
+    /// sent again with `confirm`, it is signed.
+    PolicyPreview(PolicyPreview),
+
+    /// A device's access groups.
+    GroupsShown {
+        /// The device.
+        device: Named,
+        /// Its groups.
+        groups: Vec<String>,
+    },
+
+    /// What a device may open towards this one, in words.
+    AllowedShown {
+        /// The device.
+        device: Named,
+        /// What it may open: `everything`, `nothing`, or the ports.
+        allowed: String,
+    },
+
     /// The act is prepared and needs signatures this process cannot make.
     ///
     /// **Nothing has been signed and nothing has changed.** The daemon holds what
@@ -3316,6 +3491,8 @@ mod tests {
 
     fn network(standing: Standing) -> Network {
         Network {
+            policy: false,
+            groups: Vec::new(),
             label: "test".to_owned(),
             tunnel: Tunnel::Down,
             standing,
@@ -3340,6 +3517,7 @@ mod tests {
             ipv4_block: Some("100.64.0.0/10".to_owned()),
             accused: Vec::new(),
             peers: vec![Peer {
+                groups: Vec::new(),
                 name: "nas.example.internal".to_owned(),
                 name_resolves: true,
                 id: "0a0a-0a0a-0a0a-0a0a".to_owned(),
@@ -3350,6 +3528,7 @@ mod tests {
                 standing,
                 last_contact: Contact::NoneRecorded,
                 admin: false,
+                policy_room: None,
             }],
             peer_count: 0,
             reachable_count: 0,

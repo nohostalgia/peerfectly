@@ -483,7 +483,12 @@ fn identity_spec(
     // role the admin chose when inviting; the name it proposed is a suggestion.
     let proposed = admitted_name(&invited.name);
     let name = if keeping_the_name { proposed } else { unused_name(&proposed, state) };
-    roster::types::DeviceSpec::new(keys, name, invited.role, vec![])
+    // A device joining with an invite is a computer or a phone: it keeps its
+    // policy leaves in a file, and declares a computer's room, so that it may
+    // be made light later (`access-control` D16).
+    let room = roster::policy::room_capability(roster::policy::COMPUTER_ROOM)
+        .map_err(|cause| cause.to_string())?;
+    roster::types::DeviceSpec::new(keys, name, invited.role, vec![room])
         .map_err(|cause| cause.to_string())
 }
 
@@ -647,7 +652,11 @@ mod tests {
         let spec = identity_spec(&asking, &invited("laptop", Role::Member), &state, false)
             .expect("builds");
         assert_eq!(spec.role, Role::Member, "never an admin because it asked");
-        assert!(spec.capabilities.is_empty());
+        assert_eq!(
+            roster::policy::policy_room(&spec.capabilities),
+            roster::policy::COMPUTER_ROOM,
+            "a computer's room"
+        );
         assert_eq!(spec.name, "laptop", "the record's name, not the one proposed");
 
         let spec =

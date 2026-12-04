@@ -1246,7 +1246,8 @@ async fn a_rotated_transport_key_ends_the_session_it_authenticated() {
 // ---------------------------------------------------------------------------
 
 /// The fixture's state with the founder a controller, the other two sensors,
-/// and, where `policy` says so, sensors allowed to reach controllers only.
+/// and, where `policy` says so, a policy that lets sensors open towards
+/// controllers only.
 fn grouped(network: &Network, policy: bool) -> roster::state::RosterState {
     let group = |name: &str| roster::leaf::Group::new(name).unwrap();
     let mut state = network.state.clone();
@@ -1254,12 +1255,20 @@ fn grouped(network: &Network, policy: bool) -> roster::state::RosterState {
         roster::leaf::DeviceSettings::new(roster::leaf::Mode::Full, vec![group(name)], None, None)
             .unwrap()
     };
-    state.set_settings(network.founder.device_id(), in_group("controller"));
-    state.set_settings(network.joiner.device_id(), in_group("sensori"));
-    state.set_settings(network.third.device_id(), in_group("sensori"));
+    state.set_settings(network.founder.device_id(), in_group("role:controller"));
+    state.set_settings(network.joiner.device_id(), in_group("role:sensore"));
+    state.set_settings(network.third.device_id(), in_group("role:sensore"));
     if policy {
-        state.params.policy =
-            vec![roster::parameters::Rule { from: group("sensori"), to: group("controller") }];
+        let entry = roster::policy::Entry::new(
+            roster::policy::Source::Group(group("role:sensore")),
+            vec![],
+            vec!["tcp 1883".parse().unwrap()],
+        )
+        .unwrap();
+        state.params.policy = roster::policy::Policy::of(std::collections::BTreeMap::from([(
+            group("role:controller"),
+            roster::policy::PolicyLeaf::new(vec![entry]).unwrap(),
+        )]));
     }
     state
 }
@@ -1282,35 +1291,36 @@ async fn three(
     (founder, joiner, third)
 }
 
+/// Two sensors no entry joins still hold a session, and it carries what the
+/// control plane sends: the policy governs openings, never the session
+/// (`access-control`).
 #[tokio::test]
-async fn a_sensor_may_reach_its_controller_and_nothing_else() {
+async fn members_kept_apart_by_the_policy_still_hold_a_session() {
     let relay = TestRelay::start().await;
     let network = Network::on(&relay);
     let state = grouped(&network, true);
-    let (controller, sensor, other) = three(&relay, &network, &state).await;
+    let (_controller, sensor, other) = three(&relay, &network, &state).await;
 
-    let (dialled, accepted) = session(&sensor, &controller).await;
-    assert_eq!(accepted.peer(), network.joiner.device_id(), "the controller accepts");
-    drop((dialled, accepted));
-
-    let key = other.transport_key();
-    let refused = tokio::time::timeout(PATIENCE, sensor.connect(&key)).await.unwrap();
-    assert!(matches!(refused, Err(Error::NotAllowed)), "{:?}", refused.as_ref().err());
+    let (dialled, accepted) = session(&sensor, &other).await;
+    assert_eq!(accepted.peer(), network.joiner.device_id(), "the other sensor accepts");
+    dialled.send(b"roster").await.unwrap();
+    let got = tokio::time::timeout(PATIENCE, accepted.recv()).await.unwrap().unwrap();
+    assert_eq!(got, b"roster");
 }
 
+/// A policy that changes leaves an open session open.
 #[tokio::test]
-async fn a_changed_policy_closes_what_it_no_longer_allows() {
+async fn a_changed_policy_leaves_the_session_open() {
     let relay = TestRelay::start().await;
     let network = Network::on(&relay);
     let open = grouped(&network, false);
     let (_controller, sensor, other) = three(&relay, &network, &open).await;
-    let (_dialled, accepted) = session(&sensor, &other).await;
+    let (dialled, accepted) = session(&sensor, &other).await;
 
     other.update_state(grouped(&network, true)).await;
-    assert!(
-        matches!(accepted.send(b"after").await, Err(Error::NotAllowed)),
-        "the receiver closes the session the new policy does not allow"
-    );
+    accepted.send(b"after").await.unwrap();
+    let got = tokio::time::timeout(PATIENCE, dialled.recv()).await.unwrap().unwrap();
+    assert_eq!(got, b"after", "the session still carries what is sent");
 }
 
 // ---------------------------------------------------------------------------

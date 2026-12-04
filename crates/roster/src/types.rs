@@ -195,6 +195,7 @@ pub const ALL_SCHEMAS: &[&[&str]] = &[
     PROMOTE_SCHEMA,
     DEMOTE_SCHEMA,
     RENAME_SCHEMA,
+    crate::policy::CHANGE_SCHEMA,
 ];
 
 // ---------------------------------------------------------------------------
@@ -352,6 +353,8 @@ pub enum OperationType {
     SetDevice,
     /// Admits many devices at once: the header of a batch.
     AdmitBatch,
+    /// Sets or removes the policy leaves of one or more destination groups.
+    SetPolicy,
 }
 
 impl OperationType {
@@ -366,6 +369,7 @@ impl OperationType {
         Self::SetNetwork,
         Self::SetDevice,
         Self::AdmitBatch,
+        Self::SetPolicy,
     ];
 
     /// The wire name.
@@ -381,6 +385,7 @@ impl OperationType {
             Self::SetNetwork => "set_network",
             Self::SetDevice => "set_device",
             Self::AdmitBatch => "admit_batch",
+            Self::SetPolicy => "set_policy",
         }
     }
 
@@ -396,6 +401,7 @@ impl OperationType {
             "set_network" => Ok(Self::SetNetwork),
             "set_device" => Ok(Self::SetDevice),
             "admit_batch" => Ok(Self::AdmitBatch),
+            "set_policy" => Ok(Self::SetPolicy),
             _ => Err(Error::UnknownOperationType),
         }
     }
@@ -1097,11 +1103,13 @@ pub struct NetworkParams {
     /// Sorted, without repeats. Empty at founding, and it may stay so. Carried
     /// only as a parameter leaf (see [`crate::parameters`]).
     pub anchors: Vec<DeviceId>,
-    /// The access policy: which group may open sessions to which.
+    /// The access policy: its leaves on a full member, its root alone on a
+    /// light one ([`crate::policy`]).
     ///
-    /// Sorted, without repeats. Empty is no policy: every member may reach every
-    /// member. Carried only as a parameter leaf.
-    pub policy: Vec<crate::parameters::Rule>,
+    /// `None` is no policy: every member may open towards every member. Set
+    /// only by `set_policy` operations, through the leaves they change; a
+    /// `create_network` or `set_network` never carries it.
+    pub policy: Option<crate::policy::Policy>,
     /// The blocks excluded from the network's IPv4 route on every device.
     ///
     /// Sorted, without repeats. Empty is none, a network's ordinary state.
@@ -1161,7 +1169,7 @@ impl NetworkParams {
             leaving: None,
             snapshot_window,
             anchors: Vec::new(),
-            policy: Vec::new(),
+            policy: None,
             excluded: Vec::new(),
         })
     }
@@ -1354,10 +1362,21 @@ impl NetworkParams {
     /// one encoding. The IPv4 range is instead left out when absent, so that
     /// parameters without one encode exactly as they did before it existed.
     pub(crate) fn encode(&self, writer: &mut Writer) {
+        self.encode_with(writer, true);
+    }
+
+    /// Writes the parameters as an operation carries them: without the
+    /// policy, which only `set_policy` sets.
+    pub(crate) fn encode_for_operation(&self, writer: &mut Writer) {
+        self.encode_with(writer, false);
+    }
+
+    fn encode_with(&self, writer: &mut Writer, with_policy: bool) {
+        let policy = self.policy.as_ref().filter(|_| with_policy);
         let present = 4_u64
             .saturating_add(u64::from(self.snapshot_window != 0))
             .saturating_add(u64::from(self.ipv4.is_some()))
-            .saturating_add(u64::from(!self.policy.is_empty()))
+            .saturating_add(u64::from(policy.is_some()))
             .saturating_add(u64::from(!self.anchors.is_empty()))
             .saturating_add(u64::from(self.leaving.is_some()))
             .saturating_add(u64::from(!self.excluded.is_empty()));
@@ -1376,9 +1395,9 @@ impl NetworkParams {
                 writer.array(0);
             }
         }
-        if !self.policy.is_empty() {
+        if let Some(policy) = policy {
             writer.key("policy");
-            crate::parameters::write_policy(writer, &self.policy);
+            policy.encode(writer);
         }
         writer.key("suffix").str(&self.suffix);
         if !self.anchors.is_empty() {
@@ -1423,16 +1442,11 @@ impl NetworkParams {
                 _ => Some(value.str(limits::MAX_RELAY_LEN, "relay address length")?.to_owned()),
             }
         };
-        // Left out when empty, and refused when written empty: one spelling.
+        // Left out when there is none; a policy written is its root or at least
+        // one leaf.
         let policy = match map.optional_key("policy")? {
-            Some(value) => {
-                let rules = crate::parameters::read_policy(value)?;
-                if rules.is_empty() {
-                    return Err(Error::NonCanonical);
-                }
-                rules
-            }
-            None => Vec::new(),
+            Some(value) => Some(crate::policy::Policy::decode(value)?),
+            None => None,
         };
         let suffix = map.key("suffix")?.str(limits::MAX_SUFFIX_LEN, "suffix length")?.to_owned();
         let anchors = match map.optional_key("anchors")? {
@@ -1550,6 +1564,9 @@ pub enum OperationBody {
     },
     /// Admits the devices a batch's entries name.
     AdmitBatch(crate::batch::BatchHeader),
+    /// Sets the policy leaves of one or more destination groups, or removes
+    /// them.
+    SetPolicy(crate::policy::PolicyChange),
 }
 
 impl OperationBody {
@@ -1566,6 +1583,7 @@ impl OperationBody {
             Self::SetNetwork(_) => OperationType::SetNetwork,
             Self::SetDevice { .. } => OperationType::SetDevice,
             Self::AdmitBatch(_) => OperationType::AdmitBatch,
+            Self::SetPolicy(_) => OperationType::SetPolicy,
         }
     }
 
@@ -1585,7 +1603,7 @@ impl OperationBody {
                 writer.key("device");
                 device.encode(writer);
                 writer.key("params");
-                params.encode(writer);
+                params.encode_for_operation(writer);
             }
             Self::AddDevice(device) => device.encode(writer),
             Self::RevokeDevice { device, reason } => {
@@ -1610,9 +1628,10 @@ impl OperationBody {
                 writer.key("device");
                 device.encode(writer);
             }
-            Self::SetNetwork(params) => params.encode(writer),
+            Self::SetNetwork(params) => params.encode_for_operation(writer),
             Self::SetDevice { device, change } => change.encode(device, writer),
             Self::AdmitBatch(header) => header.encode(writer),
+            Self::SetPolicy(change) => change.encode(writer),
         }
     }
 
@@ -1644,6 +1663,9 @@ impl OperationBody {
                 let device = DeviceSpec::decode(map.key("device")?)?;
                 let params = NetworkParams::decode(map.key("params")?)?;
                 map.finish()?;
+                if params.policy.is_some() {
+                    return Err(Error::InvalidValue("a policy is set by set_policy"));
+                }
                 // Both are in this one body, so the rule that no device carries
                 // a founder key is checked where it is read.
                 if device.reuses(&params.founder) {
@@ -1680,13 +1702,22 @@ impl OperationBody {
                 map.finish()?;
                 Self::Rename { device, name }
             }
-            OperationType::SetNetwork => Self::SetNetwork(NetworkParams::decode(&mut reader)?),
+            OperationType::SetNetwork => {
+                let params = NetworkParams::decode(&mut reader)?;
+                if params.policy.is_some() {
+                    return Err(Error::InvalidValue("a policy is set by set_policy"));
+                }
+                Self::SetNetwork(params)
+            }
             OperationType::SetDevice => {
                 let (device, change) = crate::leaf::SettingsChange::decode(&mut reader)?;
                 Self::SetDevice { device, change }
             }
             OperationType::AdmitBatch => {
                 Self::AdmitBatch(crate::batch::BatchHeader::decode(&mut reader)?)
+            }
+            OperationType::SetPolicy => {
+                Self::SetPolicy(crate::policy::PolicyChange::decode(&mut reader)?)
             }
         };
         reader.finish()?;
@@ -2079,7 +2110,7 @@ mod tests {
 
     #[test]
     fn the_operation_type_set_is_closed() {
-        assert_eq!(OperationType::ALL.len(), 9);
+        assert_eq!(OperationType::ALL.len(), 10);
         assert_eq!(OperationType::parse("delegate"), Err(Error::UnknownOperationType));
         assert_eq!(OperationType::parse(""), Err(Error::UnknownOperationType));
     }

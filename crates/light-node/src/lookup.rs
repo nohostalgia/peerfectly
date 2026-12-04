@@ -55,6 +55,17 @@ pub enum Query {
     /// footing it last took, where it holds one: a footing that has not
     /// changed is answered with that digest alone.
     Footing(DeviceId, Option<[u8; 32]>),
+    /// A piece of the policy leaf of `group`, under the policy `root`: its
+    /// head where `from` is `None`, else its entries from that one on
+    /// (`access-control` D16). Answered as a [`PolicyAnswer`].
+    Policy {
+        /// The policy root the light member holds.
+        root: [u8; 32],
+        /// The destination whose leaf is asked.
+        group: String,
+        /// The first entry asked, or `None` for the head.
+        from: Option<u16>,
+    },
 }
 
 /// A lookup message.
@@ -83,6 +94,10 @@ const BY_IPV6: u8 = 2;
 const BY_IPV4: u8 = 3;
 const ROOTS_AFTER: u8 = 4;
 const FOOTING: u8 = 5;
+const POLICY: u8 = 6;
+
+/// `from` in a [`Query::Policy`] asking for the head.
+const HEAD: u16 = u16::MAX;
 
 impl Message {
     /// Its bytes.
@@ -116,6 +131,12 @@ impl Message {
                         if let Some(held) = held {
                             out.extend_from_slice(held);
                         }
+                    }
+                    Query::Policy { root, group, from } => {
+                        out.push(POLICY);
+                        out.extend_from_slice(root);
+                        out.extend_from_slice(&from.unwrap_or(HEAD).to_be_bytes());
+                        out.extend_from_slice(group.as_bytes());
                     }
                 }
             }
@@ -156,6 +177,19 @@ impl Message {
                             _ => Some(<[u8; 32]>::try_from(held).ok()?),
                         };
                         Query::Footing(device, held)
+                    }
+                    POLICY => {
+                        let (root, rest) = value.split_first_chunk::<32>()?;
+                        let (from, group) = rest.split_first_chunk::<2>()?;
+                        let group = core::str::from_utf8(group).ok()?;
+                        if group.is_empty() || group.len() > roster::limits::MAX_GROUP_LEN {
+                            return None;
+                        }
+                        let from = match u16::from_be_bytes(*from) {
+                            HEAD => None,
+                            from => Some(from),
+                        };
+                        Query::Policy { root: *root, group: group.to_owned(), from }
                     }
                     _ => return None,
                 };
@@ -239,7 +273,7 @@ pub fn answers(query: &Query, leaf: &DeviceLeaf, params: &roster::types::Network
             .ipv4
             .and_then(|offset| params.ipv4_range().address_at(offset))
             .is_some_and(|held| Ipv4Addr::from(held) == *address),
-        Query::RootsAfter(_) | Query::Footing(..) => false,
+        Query::RootsAfter(_) | Query::Footing(..) | Query::Policy { .. } => false,
     }
 }
 
@@ -252,6 +286,60 @@ pub struct Footing {
     pub params: Vec<u8>,
     /// The evidence of each full member handed over.
     pub fulls: Vec<Vec<u8>>,
+}
+
+/// The bytes of entries a [`PolicyAnswer::Entries`] carries at most: with the
+/// answer's, the channel's and the frame's headers, within the least message
+/// every end takes (`transport_wire::frame::Limits::LEAST`), so a piece is
+/// never put back together from parts.
+pub const PIECE_ROOM: usize = 1_536;
+
+/// What a full member answers a [`Query::Policy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyAnswer {
+    /// It stands on another policy root than the one asked under.
+    OtherRoot,
+    /// The destination has no leaf: nothing opens towards it by it.
+    NoLeaf,
+    /// The leaf's head (`roster::policy::leaf_head`).
+    Head(Vec<u8>),
+    /// Entries from the one asked on (`roster::policy::leaf_entries`).
+    Entries(Vec<u8>),
+}
+
+const OTHER_ROOT: u8 = 0;
+const NO_LEAF: u8 = 1;
+const LEAF_HEAD: u8 = 2;
+const LEAF_ENTRIES: u8 = 3;
+
+impl PolicyAnswer {
+    /// Its bytes.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::OtherRoot => Vec::from([OTHER_ROOT]),
+            Self::NoLeaf => Vec::from([NO_LEAF]),
+            Self::Head(bytes) | Self::Entries(bytes) => {
+                let mut out = Vec::with_capacity(bytes.len().saturating_add(1));
+                out.push(if matches!(self, Self::Head(_)) { LEAF_HEAD } else { LEAF_ENTRIES });
+                out.extend_from_slice(bytes);
+                out
+            }
+        }
+    }
+
+    /// Reads one back; `None` for anything else.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let (&kind, rest) = bytes.split_first()?;
+        match kind {
+            OTHER_ROOT if rest.is_empty() => Some(Self::OtherRoot),
+            NO_LEAF if rest.is_empty() => Some(Self::NoLeaf),
+            LEAF_HEAD => Some(Self::Head(rest.to_vec())),
+            LEAF_ENTRIES if !rest.is_empty() => Some(Self::Entries(rest.to_vec())),
+            _ => None,
+        }
+    }
 }
 
 /// The context a footing's digest is derived under.
@@ -297,26 +385,34 @@ impl Footing {
             return None;
         }
         let (params, rest) = rest.split_at_checked(length)?;
-        Some(Self {
-            devices_root: devices_root.try_into().ok()?,
-            params: params.to_vec(),
-            fulls: decode_roots(rest)?,
-        })
+        let fulls = decode_roots(rest)?;
+        Some(Self { devices_root: devices_root.try_into().ok()?, params: params.to_vec(), fulls })
     }
 }
 
-/// Takes what a full member handed over as `footing`: the parameters, where
-/// they make the root this member holds, and each full member whose evidence
-/// holds. Whether anything this member keeps changed.
+/// A footing that stands on another root than the one this member holds: its
+/// parameters do not make it. Nothing of it was taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OtherRoot;
+
+/// Takes what a full member handed over as `footing`: the parameters, and
+/// each full member whose evidence holds. Whether anything this member keeps
+/// changed. The policy leaves are asked apart, in pieces ([`Query::Policy`]).
 ///
-/// Nothing is believed on the word of whoever sent it: parameters that do not
-/// make the signed root are left aside, and evidence that does not hold is
-/// not kept.
-pub fn take_footing(member: &mut roster::member::LightMember, footing: &Footing) -> bool {
-    let mut changed = false;
-    if let Ok(params) = roster::types::NetworkParams::from_bytes(&footing.params) {
-        changed |= member.take_params(&footing.devices_root, params).unwrap_or(false);
-    }
+/// Nothing is believed on the word of whoever sent it, and nothing is taken
+/// of a footing whose parameters do not make the root this member holds
+/// (`access-control` D17): the member catches up with the roots first.
+///
+/// # Errors
+///
+/// [`OtherRoot`] where the parameters do not make the root this member holds.
+pub fn take_footing(
+    member: &mut roster::member::LightMember,
+    footing: &Footing,
+) -> Result<bool, OtherRoot> {
+    let params =
+        roster::types::NetworkParams::from_bytes(&footing.params).map_err(|_| OtherRoot)?;
+    let mut changed = member.take_params(&footing.devices_root, params).map_err(|_| OtherRoot)?;
     for evidence in &footing.fulls {
         let Ok(shown) = roster::membership::Evidence::from_bytes(evidence) else { continue };
         if shown.leaf.settings.mode != roster::leaf::Mode::Full {
@@ -324,7 +420,7 @@ pub fn take_footing(member: &mut roster::member::LightMember, footing: &Footing)
         }
         changed |= member.learn(evidence).is_ok();
     }
-    changed
+    Ok(changed)
 }
 
 /// Why an answer was not believed.

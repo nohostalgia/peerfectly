@@ -103,7 +103,8 @@ jobs:
   # Every decoder of bytes from a member or a stranger, fuzzed a minute each
   # (F-35): roster operations, roots and attestations, roster-sync and
   # enrolment messages, the evidence shown at a session's opening, local
-  # announcements and binding frames. The weekly workflow goes deeper. A crash
+  # announcements, binding frames, a light member's lookup messages and the
+  # pieces of policy leaves it takes. The weekly workflow goes deeper. A crash
   # fails the job and leaves its input as an artifact.
   fuzz:
     runs-on: ubuntu-latest

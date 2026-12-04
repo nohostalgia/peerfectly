@@ -21,8 +21,51 @@ pub fn resolve(state: &RosterState, query: &Query) -> Option<DeviceId> {
             router.member_at(*address)
         }
         Query::Ipv4(address) => tunnel::Ipv4Holdings::of_state(state).holder(*address),
-        Query::RootsAfter(_) | Query::Footing(..) => None,
+        Query::RootsAfter(_) | Query::Footing(..) | Query::Policy { .. } => None,
     }
+}
+
+/// A piece of the policy leaf of `group` a full member holding `roster` hands
+/// a light member, under the policy `root` it asked under (`access-control`
+/// D16): its head where `from` is `None`, else its entries from that one, as
+/// many as one answer carries ([`PIECE_ROOM`]).
+#[must_use]
+pub fn policy_piece(
+    roster: &roster::roster::Roster,
+    root: &[u8; 32],
+    group: &str,
+    from: Option<u16>,
+) -> Vec<u8> {
+    let piece = |state: &RosterState| {
+        let Some(policy) = &state.params.policy else { return PolicyAnswer::OtherRoot };
+        if policy.root() != *root {
+            return PolicyAnswer::OtherRoot;
+        }
+        let Ok(group) = roster::leaf::Group::destination(group) else {
+            return PolicyAnswer::NoLeaf;
+        };
+        let (Some(leaf), Some(proof)) = (policy.leaf(&group), policy.prove(&group)) else {
+            return PolicyAnswer::NoLeaf;
+        };
+        match from {
+            None => PolicyAnswer::Head(roster::policy::leaf_head(leaf, &proof)),
+            Some(from) => {
+                let entries = roster::policy::leaf_entries(leaf, usize::from(from), PIECE_ROOM);
+                if entries.is_empty() {
+                    return PolicyAnswer::NoLeaf;
+                }
+                PolicyAnswer::Entries(entries)
+            }
+        }
+    };
+    // Read where it is kept, as the footing is.
+    if let Some(state) = roster.held_state() {
+        return piece(state).encode();
+    }
+    roster
+        .snapshot()
+        .and_then(|held| roster.state_for_root(&held.body().root))
+        .map_or_else(Vec::new, |(_, state)| piece(&state).encode())
 }
 
 /// The evidence of the full members a full member holding `roster` hands the
@@ -91,10 +134,17 @@ pub fn footing_of(
         let digest = footing.digest();
         if held == Some(&digest) { digest.to_vec() } else { footing.encode() }
     };
-    let footing = |state: &RosterState| Footing {
-        devices_root: state.devices.root(),
-        params: state.params.to_bytes(),
-        fulls: handed_evidence(roster, asker, recent),
+    let footing = |state: &RosterState| {
+        // The policy by its root: a light member keeps 32 bytes of it, and
+        // asks the leaves governing it apart, in pieces (`access-control`
+        // D16).
+        let mut params = state.params.clone();
+        params.policy = params.policy.as_ref().map(roster::policy::Policy::pruned);
+        Footing {
+            devices_root: state.devices.root(),
+            params: params.to_bytes(),
+            fulls: handed_evidence(roster, asker, recent),
+        }
     };
     // Read where it is kept: asked of a full member by every light member
     // that takes a root, so a copy of the state each time was a copy per light
@@ -241,6 +291,13 @@ mod tests {
             fulls: vec![vec![4; 40], vec![5; 2]],
         };
         assert_eq!(Footing::decode(&footing.encode()), Some(footing.clone()));
+        // The bytes a footing always was: the policy's leaves are asked apart.
+        let mut before = Vec::new();
+        before.extend_from_slice(&footing.devices_root);
+        before.extend_from_slice(&3_u32.to_be_bytes());
+        before.extend_from_slice(&footing.params);
+        before.extend_from_slice(&encode_roots(&footing.fulls));
+        assert_eq!(footing.encode(), before);
         let cut = footing.encode().get(..20).map(<[u8]>::to_vec).unwrap();
         assert_eq!(Footing::decode(&cut), None, "cut short");
         let asked =
@@ -255,6 +312,50 @@ mod tests {
         assert_eq!(Message::decode(&after.encode()), Some(after.clone()));
         let cut = after.encode().get(..20).map(<[u8]>::to_vec).unwrap();
         assert_eq!(Message::decode(&cut), None, "a root cut short");
+        for from in [None, Some(0), Some(7)] {
+            let piece = Message::Request {
+                id: 5,
+                query: Query::Policy { root: [3; 32], group: "role:led".to_owned(), from },
+            };
+            assert_eq!(Message::decode(&piece.encode()), Some(piece));
+        }
+        for answer in [
+            PolicyAnswer::OtherRoot,
+            PolicyAnswer::NoLeaf,
+            PolicyAnswer::Head(vec![0, 1, 2]),
+            PolicyAnswer::Entries(vec![0, 1, 9]),
+        ] {
+            assert_eq!(PolicyAnswer::decode(&answer.encode()), Some(answer));
+        }
+        assert_eq!(PolicyAnswer::decode(&[]), None);
+        assert_eq!(PolicyAnswer::decode(&[3]), None, "entries, none");
+    }
+
+    /// What a light member's engine does with a full member's pieces,
+    /// written out: each leaf governing it asked, head then entries, verified
+    /// and written to a store committed once every leaf proves. The answers
+    /// are `policy_piece`'s, so the two halves are held to each other.
+    fn fetched(
+        roster: &Roster,
+        light: &LightMember,
+        store: &mut roster::policy::MemoryStore,
+    ) -> Result<(), roster::policy::Taken> {
+        use roster::policy::{Piece, Taken, Taking};
+        let key = light.policy_key().unwrap();
+        let mut taking = Taking::new(store, key, light.destinations())?;
+        while let Some((group, from)) = taking.next_ask() {
+            let answer = policy_piece(roster, &key.root, group.as_str(), from);
+            match PolicyAnswer::decode(&answer).unwrap() {
+                PolicyAnswer::NoLeaf => taking.take(store, Piece::NoLeaf(&group))?,
+                PolicyAnswer::Head(head) => taking.take(store, Piece::Head(&group, &head))?,
+                PolicyAnswer::Entries(bytes) => taking.take(store, Piece::Entries(&bytes))?,
+                PolicyAnswer::OtherRoot => panic!("asked under the root it holds"),
+            }
+        }
+        match taking.finish(store) {
+            Taken::Held { .. } => Ok(()),
+            other => Err(other),
+        }
     }
 
     /// A founder signs a change, and a root over it.
@@ -275,6 +376,121 @@ mod tests {
         root
     }
 
+    /// A light member fetches the leaves of its own groups in pieces, from the
+    /// root its footing stands on, and judges by them alone (`access-control`
+    /// D16).
+    #[test]
+    fn a_light_member_fetches_its_own_policy_leaves_in_pieces() {
+        use roster::leaf::{Group, SettingsChange};
+        use roster::policy::{Entry, MemoryStore, PolicyChange, PolicyLeaf, PolicyStore, Source};
+
+        let (mut roster, members, founder) = rooted_with_founder();
+        let sensor = members.get(2).unwrap().device_id();
+        let mut light = light_for(&roster, &sensor);
+        let group = |name: &str| Group::new(name).unwrap();
+        let leaf = |from: &str, port: &str| {
+            PolicyLeaf::new(vec![
+                Entry::new(Source::parse(from).unwrap(), vec![], vec![port.parse().unwrap()])
+                    .unwrap(),
+            ])
+            .unwrap()
+        };
+        let groups = OperationBody::SetDevice {
+            device: sensor,
+            change: SettingsChange {
+                groups: Some(vec![group("role:sensore")]),
+                ..SettingsChange::default()
+            },
+        };
+        let root = signed_on(&mut roster, &founder, groups);
+        light.offer_root(&root).unwrap();
+        // Many entries, so the leaf comes in several pieces.
+        let many: Vec<Entry> = (1..=120_u16)
+            .map(|port| {
+                let from = Source::parse(&format!("role:x{port}")).unwrap();
+                Entry::new(
+                    from,
+                    vec!["site".to_owned()],
+                    vec![format!("tcp {port}").parse().unwrap()],
+                )
+                .unwrap()
+            })
+            .chain([Entry::new(
+                Source::parse("role:controller").unwrap(),
+                vec![],
+                vec!["tcp 80".parse().unwrap()],
+            )
+            .unwrap()])
+            .collect();
+        let policy = PolicyChange::new(vec![
+            (group("role:sensore"), Some(PolicyLeaf::new(many).unwrap())),
+            (group("role:altro"), Some(leaf("*", "tcp 1"))),
+        ])
+        .unwrap();
+        let root = signed_on(&mut roster, &founder, OperationBody::SetPolicy(policy));
+        light.offer_root(&root).unwrap();
+
+        let footing = Footing::decode(&footing_of(&roster, &sensor, None, &|_| false)).unwrap();
+        let params = roster::types::NetworkParams::from_bytes(&footing.params).unwrap();
+        assert!(params.policy.unwrap().leaves().is_none(), "the policy by its root alone");
+        assert!(take_footing(&mut light, &footing).is_ok());
+
+        // Its own leaf renewed, as it is once a root names it: its groups count.
+        let state = roster.state().unwrap();
+        let renewed = roster::membership::Evidence {
+            leaf: state.devices.get(&sensor).unwrap().as_ref().clone(),
+            root: root.clone(),
+            proof: roster::membership::MembershipProof::of(&state, &sensor).unwrap(),
+        };
+        light.renew(renewed).unwrap();
+        let mut store = MemoryStore::new(roster::policy::COMPUTER_ROOM);
+        assert!(light.allowance_for(&mut store, &[group("role:controller")]).is_nothing());
+        fetched(&roster, &light, &mut store).unwrap();
+        let held = store.len();
+        assert_eq!(
+            held,
+            roster::policy::light_size(state.params.policy.as_ref().unwrap(), &light.own_groups())
+        );
+        assert!(held > PIECE_ROOM, "more than one piece: {held}");
+        let allowed = light.allowance_for(&mut store, &[group("role:controller")]);
+        assert!(allowed.tcp(80) && !allowed.tcp(22), "{allowed:?}");
+        assert!(light.allowance_for(&mut store, &[group("role:altro")]).is_nothing());
+
+        // Asked under another root, a full member says so; a group with no
+        // leaf is answered as such.
+        let other = policy_piece(&roster, &[9; 32], "role:sensore", None);
+        assert_eq!(PolicyAnswer::decode(&other), Some(PolicyAnswer::OtherRoot));
+        let key = light.policy_key().unwrap();
+        let none = policy_piece(&roster, &key.root, "role:nessuno", None);
+        assert_eq!(PolicyAnswer::decode(&none), Some(PolicyAnswer::NoLeaf));
+    }
+
+    /// The leaf of `*` governs every device: a light member in no group
+    /// fetches it, and an admin, judged by `admin`, matches it
+    /// (`access-control`).
+    #[test]
+    fn a_light_member_fetches_the_leaf_of_everyone() {
+        use roster::leaf::Group;
+        use roster::policy::{Entry, MemoryStore, PolicyChange, PolicyLeaf, Source};
+
+        let (mut roster, members, founder) = rooted_with_founder();
+        let sensor = members.get(2).unwrap().device_id();
+        let mut light = light_for(&roster, &sensor);
+        let entry = Entry::new(Source::parse("admin").unwrap(), vec![], vec![]).unwrap();
+        let policy =
+            PolicyChange::one(Group::everyone(), Some(PolicyLeaf::new(vec![entry]).unwrap()));
+        let root = signed_on(&mut roster, &founder, OperationBody::SetPolicy(policy));
+        light.offer_root(&root).unwrap();
+        let footing = Footing::decode(&footing_of(&roster, &sensor, None, &|_| false)).unwrap();
+        assert!(take_footing(&mut light, &footing).is_ok());
+
+        let mut store = MemoryStore::new(roster::policy::COMPUTER_ROOM);
+        fetched(&roster, &light, &mut store).unwrap();
+        let admin = roster::leaf::judged_groups(&[], roster::types::Role::Admin);
+        assert!(light.allowance_for(&mut store, &admin).all, "an admin opens anything");
+        assert!(light.allowance_for(&mut store, &[Group::new("role:x").unwrap()]).is_nothing());
+    }
+
     #[test]
     fn a_light_member_is_handed_full_members_and_follows_the_parameters() {
         let (mut roster, members, founder) = rooted_with_founder();
@@ -285,7 +501,7 @@ mod tests {
         // A home network: full members to turn to besides its contact.
         let answer = footing_of(&roster, &sensor, None, &|_| false);
         let footing = Footing::decode(&answer).unwrap();
-        assert!(take_footing(&mut light, &footing), "it keeps what it was handed");
+        assert_eq!(take_footing(&mut light, &footing), Ok(true), "it keeps what it was handed");
         let kept = light.known_fulls();
         assert!(!kept.is_empty(), "something besides the admin that admitted it");
         assert!(!kept.contains(&sensor) && !kept.contains(&light.contact()));
@@ -296,7 +512,7 @@ mod tests {
         let root = signed_on(&mut roster, &founder, OperationBody::SetNetwork(params));
         light.offer_root(&root).unwrap();
         let footing = Footing::decode(&footing_of(&roster, &sensor, None, &|_| false)).unwrap();
-        assert!(take_footing(&mut light, &footing));
+        assert_eq!(take_footing(&mut light, &footing), Ok(true));
         assert_eq!(light.params().anchors, vec![laptop], "the anchor list reached it");
         assert!(light.known_fulls().contains(&laptop), "with the anchor's leaf");
 
@@ -336,7 +552,7 @@ mod tests {
             shown.leaf.record.name = "intruder".into();
             *evidence = shown.to_bytes();
         }
-        assert!(!take_footing(&mut light, &footing), "nothing taken");
+        assert_eq!(take_footing(&mut light, &footing), Err(OtherRoot), "nothing taken");
         assert_eq!(light.params(), &before);
         assert!(light.known_fulls().is_empty());
     }

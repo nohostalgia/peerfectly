@@ -70,7 +70,8 @@ pub fn sign_over_heads(roster: &Roster, identity: &NodeIdentity) -> Result<Vec<u
     // as old as it is. A roster whose clock cannot say what time it is cannot
     // date one, and signs none.
     let Some(issued_at) = roster.unix_now() else {
-        return Err("this roster's clock cannot say what time it is, so it cannot date an                     attestation"
+        return Err("this roster's clock cannot say what time it is, so it cannot date an \
+                    attestation"
             .to_owned());
     };
     let body = Attestation::new(

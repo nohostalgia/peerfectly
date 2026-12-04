@@ -7,6 +7,10 @@
 //!   under it (its footing) asked of that peer;
 //! - a footing that came back is taken where it holds; one that did not is
 //!   asked of the next member a session opens with;
+//! - the policy leaves governing the member, where its store does not hold
+//!   them for its parameters, are asked of the member whose footing it took,
+//!   piece by piece, verified as they come and kept in the store once every
+//!   one proves (`access-control` D16);
 //! - a proof that has aged is renewed, from the member's contact first, then
 //!   from each member it holds a session with;
 //! - a peer's evidence is judged against the roots the member remembers, and a
@@ -21,16 +25,20 @@
 //! again, follows the state. One upkeep at a time, as the daemon's single
 //! upkeep task did: a chain owed first, then a footing, then a renewal.
 
+use alloc::borrow::ToOwned;
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
 use roster::id::DeviceId;
+use roster::leaf::Group;
 use roster::member::LightMember;
 use roster::membership::{Evidence, Shown};
 use roster::merkle::Hash;
+use roster::policy::{Allowance, COMPUTER_ROOM, MemoryStore, Piece, PolicyStore, Taken, Taking};
 
 use crate::channel::Channel;
-use crate::lookup::{self, Footing, Message, Query};
+use crate::lookup::{self, Footing, Message, PolicyAnswer, Query};
 
 /// How long an answer is waited for, in milliseconds, before the question is
 /// taken as unanswered.
@@ -87,15 +95,42 @@ pub enum Output {
 /// What a question asked is for.
 #[derive(Debug, Clone)]
 enum Asking {
-    /// The roots after the current one, then `root`, which could not be placed.
-    Chain { root: Vec<u8> },
+    /// The roots after the current one, then `root`, which could not be placed,
+    /// where one was pushed. `retry` where asked because a footing stood on
+    /// another root: the footing asked after it is the last try of that member.
+    Chain { root: Option<Vec<u8>>, retry: bool },
     /// What the member stands on. `adopted` where asked after a root adopted,
-    /// so an answer missing is asked again of the next member met.
-    Footing { adopted: bool },
+    /// so an answer missing is asked again of the next member met; `retry`
+    /// where asked again after catching up with the roots (`access-control`
+    /// D17).
+    Footing { adopted: bool, retry: bool },
     /// The member's own evidence, by its address; `rest` asked next.
     Renewal { query: Query, rest: Vec<DeviceId> },
     /// A member, by `query`; `rest` asked next.
     Find { query: Query, rest: Vec<DeviceId> },
+    /// A piece of a policy leaf, for the fetch numbered `fetch`.
+    Policy { fetch: u32 },
+}
+
+/// The policy leaves being fetched, piece by piece (`access-control` D16).
+#[derive(Debug)]
+struct Fetch {
+    /// Its number: an answer to an earlier fetch is not taken into it.
+    id: u32,
+    /// Who is asked.
+    peer: DeviceId,
+    /// What came of it so far.
+    taking: Taking,
+}
+
+/// Why a fetch stopped before its end.
+enum Stop {
+    /// What became of the leaves.
+    Failed(Taken),
+    /// The member asked stands on another policy root.
+    OtherRoot,
+    /// Nothing came back in time.
+    Unanswered,
 }
 
 impl Asking {
@@ -117,7 +152,7 @@ struct Pending {
 }
 
 /// A light member, and what its upkeep owes.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Engine {
     member: LightMember,
     /// The members it holds a session with.
@@ -141,15 +176,31 @@ pub struct Engine {
     pending: BTreeMap<u32, Pending>,
     /// The next question's id: how many were ever asked.
     next_id: u32,
+    /// Where the member keeps its policy leaves.
+    store: Box<dyn PolicyStore + Send>,
+    /// The leaves being fetched.
+    fetch: Option<Fetch>,
+    /// How many fetches were ever started.
+    fetches: u32,
+    /// What became of the last root pushed, for a board to say on its cable.
+    heard: Option<alloc::string::String>,
     out: VecDeque<Output>,
 }
 
 impl Engine {
     /// An engine over `member`, which owes the footing of the first member a
-    /// session opens with.
+    /// session opens with, keeping its policy leaves in memory: a computer's
+    /// room ([`COMPUTER_ROOM`]).
     #[must_use]
-    pub const fn new(member: LightMember) -> Self {
-        Self {
+    pub fn new(member: LightMember) -> Self {
+        Self::with_store(member, Box::new(MemoryStore::new(COMPUTER_ROOM)))
+    }
+
+    /// An engine over `member`, keeping its policy leaves in `store`: what it
+    /// holds there for the member's parameters is used from the start.
+    #[must_use]
+    pub fn with_store(member: LightMember, store: Box<dyn PolicyStore + Send>) -> Self {
+        let mut engine = Self {
             member,
             sessions: BTreeSet::new(),
             chain_owed: None,
@@ -161,8 +212,39 @@ impl Engine {
             footing_held: None,
             pending: BTreeMap::new(),
             next_id: 0,
+            store,
+            fetch: None,
+            fetches: 0,
+            heard: None,
             out: VecDeque::new(),
-        }
+        };
+        let taken = match engine.member.policy_key() {
+            None => Taken::NoPolicy,
+            Some(key) if engine.store.held() == Some(key) => {
+                Taken::Held { size: engine.store.len(), room: engine.store.room() }
+            }
+            Some(_) => Taken::Fetching,
+        };
+        engine.member.set_policy_taken(taken);
+        engine
+    }
+
+    /// What a peer carrying `opener` may open towards this member, from the
+    /// leaves its store holds.
+    pub fn allowance_for(&mut self, opener: &[Group]) -> Allowance {
+        self.member.allowance_for(&mut *self.store, opener)
+    }
+
+    /// What became of the last root pushed, once: a board says it on its
+    /// cable, so that one that stops following its network says why.
+    pub fn take_heard(&mut self) -> Option<alloc::string::String> {
+        self.heard.take()
+    }
+
+    /// The store the member keeps its policy leaves in.
+    #[must_use]
+    pub fn store(&self) -> &(dyn PolicyStore + Send) {
+        &*self.store
     }
 
     /// The member.
@@ -256,7 +338,14 @@ impl Engine {
     /// member stands on asked of `peer`: asked by the upkeep rather than here,
     /// so the answer does not wait behind this very message on the session.
     pub fn root_pushed(&mut self, peer: DeviceId, root: &[u8], now: u64) {
-        let Ok(outcome) = self.member.offer_root(root) else { return };
+        let offered = self.member.offer_root(root);
+        let from = peer.to_hex();
+        let from = from.get(..8).unwrap_or(&from);
+        self.heard = Some(match &offered {
+            Ok(outcome) => alloc::format!("a root from {from}: {outcome:?}"),
+            Err(cause) => alloc::format!("a root from {from} that does not read: {cause}"),
+        });
+        let Ok(outcome) = offered else { return };
         match outcome {
             roster::light::RootOutcome::NeedsChain => {
                 // Roots were missed: the one who sent this has the chain.
@@ -403,12 +492,17 @@ impl Engine {
         if let Some((peer, root)) = self.chain_owed.take()
             && let Some(current) = self.member.current()
         {
-            self.ask(peer, Query::RootsAfter(current), Asking::Chain { root }, now);
+            self.ask(
+                peer,
+                Query::RootsAfter(current),
+                Asking::Chain { root: Some(root), retry: false },
+                now,
+            );
             return;
         }
         if let Some(peer) = self.adopted_from.take() {
             self.out.push_back(Output::Keep);
-            self.ask_footing(peer, true, now);
+            self.ask_footing(peer, true, false, now);
             return;
         }
         if core::mem::take(&mut self.renewal_owed) {
@@ -424,9 +518,9 @@ impl Engine {
     }
 
     /// Asks the footing of `peer`.
-    fn ask_footing(&mut self, peer: DeviceId, adopted: bool, now: u64) {
+    fn ask_footing(&mut self, peer: DeviceId, adopted: bool, retry: bool, now: u64) {
         let query = Query::Footing(self.member.device(), self.footing_held);
-        self.ask(peer, query, Asking::Footing { adopted }, now);
+        self.ask(peer, query, Asking::Footing { adopted, retry }, now);
     }
 
     /// Asks the first of the peers `asking` holds, the rest kept for after.
@@ -455,7 +549,7 @@ impl Engine {
                 let peer = rest.remove(0);
                 self.ask(peer, query.clone(), Asking::Find { query, rest }, now);
             }
-            Asking::Chain { .. } | Asking::Footing { .. } => {}
+            Asking::Chain { .. } | Asking::Footing { .. } | Asking::Policy { .. } => {}
         }
     }
 
@@ -475,11 +569,9 @@ impl Engine {
     fn answered(&mut self, pending: Pending, answer: Option<&[u8]>, now: u64) {
         let peer = pending.peer;
         match pending.asking {
-            Asking::Chain { root } => {
+            Asking::Chain { root, retry } => {
                 let Some(chain) = answer.and_then(lookup::decode_roots) else { return };
-                for missed in
-                    chain.iter().map(Vec::as_slice).chain(core::iter::once(root.as_slice()))
-                {
+                for missed in chain.iter().chain(root.iter()).map(Vec::as_slice) {
                     let _ = self.member.offer_root(missed);
                 }
                 self.out.push_back(Output::Keep);
@@ -488,13 +580,23 @@ impl Engine {
                 if self.member.needs_renewal() {
                     self.renewal_owed = true;
                 }
-                self.ask_footing(peer, false, now);
+                self.ask_footing(peer, false, retry, now);
             }
-            Asking::Footing { adopted } => {
-                let taken = answer.is_some_and(|answer| self.take_footing(answer));
-                if adopted && !taken {
+            Asking::Footing { adopted, retry } => {
+                let footed = answer.map_or(Footed::Nothing, |answer| self.take_footing(answer));
+                match (footed, self.member.current()) {
+                    (Footed::Taken, _) => self.fetch_policy(peer, now),
+                    // A root this member missed, while it restarted: the one
+                    // that answered has the roots after its own, then the
+                    // footing again. Once: a member behind this one has none.
+                    (Footed::OtherRoot, Some(current)) if !retry => {
+                        let asking = Asking::Chain { root: None, retry: true };
+                        self.ask(peer, Query::RootsAfter(current), asking, now);
+                    }
+                    // Another member met may stand on the root this one holds.
+                    (Footed::OtherRoot, _) => self.footing_due = true,
                     // Nothing came back: a light peer, or no answer in time.
-                    self.footing_due = true;
+                    (Footed::Nothing, _) => self.footing_due |= adopted,
                 }
                 self.out.push_back(Output::StateChanged);
             }
@@ -507,6 +609,8 @@ impl Engine {
                     self.renewal_wait = RENEWAL_AGAIN_MS;
                     self.out.push_back(Output::Keep);
                     self.out.push_back(Output::Renewed);
+                    // Its groups may have changed with its leaf.
+                    self.fetch_policy(peer, now);
                 } else {
                     self.ask_in_turn(Asking::Renewal { query, rest }, now);
                 }
@@ -524,20 +628,130 @@ impl Engine {
                     None => self.ask_in_turn(Asking::Find { query, rest }, now),
                 }
             }
+            Asking::Policy { fetch } => {
+                if self.fetch.as_ref().is_none_or(|current| current.id != fetch) {
+                    return;
+                }
+                let answer = answer.and_then(PolicyAnswer::decode);
+                match self.take_piece(answer) {
+                    Ok(()) => self.ask_piece(now),
+                    Err(stop) => {
+                        self.fetch = None;
+                        match stop {
+                            Stop::Failed(taken) => self.set_taken(taken),
+                            // Its root moved on: what it stands on, again.
+                            Stop::OtherRoot => self.ask_footing(peer, false, false, now),
+                            // Asked again of the next member met.
+                            Stop::Unanswered => self.footing_due = true,
+                        }
+                    }
+                }
+            }
         }
     }
 
-    /// Takes a footing answer: its own digest back, nothing changed; else the
-    /// footing, where it holds. Whether one was taken.
-    fn take_footing(&mut self, answer: &[u8]) -> bool {
-        if self.footing_held.is_some_and(|held| answer == held.as_slice()) {
-            return true;
+    /// Records what became of the policy leaves; the state changed where it
+    /// did.
+    fn set_taken(&mut self, taken: Taken) {
+        if self.member.policy_taken() != Some(taken) {
+            self.member.set_policy_taken(taken);
+            self.out.push_back(Output::StateChanged);
         }
-        let Some(footing) = Footing::decode(answer) else { return false };
-        if lookup::take_footing(&mut self.member, &footing) {
-            self.out.push_back(Output::Keep);
-        }
-        self.footing_held = Some(footing.digest());
-        true
     }
+
+    /// Starts fetching the policy leaves of `peer`, where the store does not
+    /// hold those of the member's parameters and no fetch for them runs.
+    fn fetch_policy(&mut self, peer: DeviceId, now: u64) {
+        let Some(key) = self.member.policy_key() else {
+            self.fetch = None;
+            self.set_taken(Taken::NoPolicy);
+            return;
+        };
+        if self.store.held() == Some(key) {
+            self.fetch = None;
+            let held = Taken::Held { size: self.store.len(), room: self.store.room() };
+            self.set_taken(held);
+            return;
+        }
+        if self.fetch.as_ref().is_some_and(|fetch| fetch.taking.key() == key) {
+            return;
+        }
+        let destinations = self.member.destinations();
+        match Taking::new(&mut *self.store, key, destinations) {
+            Ok(taking) => {
+                self.fetches = self.fetches.wrapping_add(1);
+                self.fetch = Some(Fetch { id: self.fetches, peer, taking });
+                self.set_taken(Taken::Fetching);
+                self.ask_piece(now);
+            }
+            Err(taken) => {
+                self.fetch = None;
+                self.set_taken(taken);
+            }
+        }
+    }
+
+    /// Asks the next piece of the fetch, or ends it where none is left.
+    fn ask_piece(&mut self, now: u64) {
+        let Some(fetch) = &self.fetch else { return };
+        let Some((group, from)) = fetch.taking.next_ask() else {
+            if let Some(fetch) = self.fetch.take() {
+                let taken = fetch.taking.finish(&mut *self.store);
+                self.set_taken(taken);
+                // What peers may open follows the leaves now held.
+                self.out.push_back(Output::StateChanged);
+            }
+            return;
+        };
+        let root = fetch.taking.key().root;
+        let query = Query::Policy { root, group: group.as_str().to_owned(), from };
+        let (peer, id) = (fetch.peer, fetch.id);
+        self.ask(peer, query, Asking::Policy { fetch: id }, now);
+    }
+
+    /// Takes one answer into the fetch: a head, entries, or no leaf.
+    fn take_piece(&mut self, answer: Option<PolicyAnswer>) -> Result<(), Stop> {
+        let Some(fetch) = &mut self.fetch else { return Err(Stop::Unanswered) };
+        let asked = fetch.taking.next_ask().map(|(group, _)| group);
+        let piece = match (&answer, &asked) {
+            (None, _) => return Err(Stop::Unanswered),
+            (Some(PolicyAnswer::OtherRoot), _) => return Err(Stop::OtherRoot),
+            (Some(PolicyAnswer::NoLeaf), Some(group)) => Piece::NoLeaf(group),
+            (Some(PolicyAnswer::Head(head)), Some(group)) => Piece::Head(group, head),
+            (Some(PolicyAnswer::Entries(bytes)), _) => Piece::Entries(bytes),
+            (Some(_), None) => return Err(Stop::Failed(Taken::Unproved)),
+        };
+        fetch.taking.take(&mut *self.store, piece).map_err(Stop::Failed)
+    }
+
+    /// Takes a footing answer: its own digest back, nothing changed; else the
+    /// footing, where it stands on the root this member holds. Only a footing
+    /// taken is held, so one on another root is answered whole next time.
+    fn take_footing(&mut self, answer: &[u8]) -> Footed {
+        if self.footing_held.is_some_and(|held| answer == held.as_slice()) {
+            return Footed::Taken;
+        }
+        let Some(footing) = Footing::decode(answer) else { return Footed::Nothing };
+        match lookup::take_footing(&mut self.member, &footing) {
+            Ok(changed) => {
+                if changed {
+                    self.out.push_back(Output::Keep);
+                }
+                self.footing_held = Some(footing.digest());
+                Footed::Taken
+            }
+            Err(lookup::OtherRoot) => Footed::OtherRoot,
+        }
+    }
+}
+
+/// What became of a footing answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Footed {
+    /// Taken, or its digest back: nothing changed.
+    Taken,
+    /// It stands on another root than the one this member holds.
+    OtherRoot,
+    /// No answer, or not a footing.
+    Nothing,
 }

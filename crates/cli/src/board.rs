@@ -181,6 +181,7 @@ struct Board {
     transport: [u8; 32],
     attestation: [u8; 32],
     serial: Vec<u8>,
+    room: Option<u32>,
 }
 
 impl Cli<'_> {
@@ -207,8 +208,8 @@ impl Cli<'_> {
         // The board, as it says itself every two seconds while it waits.
         println!("waiting for the board on {port}…");
         let board = match next_line(&mut cable) {
-            Ok(Line::Keys { signing, transport, attestation, serial }) => {
-                Board { signing, transport, attestation, serial }
+            Ok(Line::Keys { signing, transport, attestation, serial, room }) => {
+                Board { signing, transport, attestation, serial, room }
             }
             Ok(_) | Err(_) => {
                 return Err(format!(
@@ -325,6 +326,7 @@ impl Cli<'_> {
                 signing: roster::hex::encode(&board.signing),
                 transport: roster::hex::encode(&board.transport),
                 attestation: roster::hex::encode(&board.attestation),
+                policy_room: board.room.map(u64::from),
             }],
         };
         let admitting = AdmittingAsked {

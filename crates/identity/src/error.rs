@@ -200,7 +200,8 @@ impl fmt::Display for Error {
                 "the key would not open: the passphrase is wrong, or the stored key was changed",
             ),
             Self::UnacceptableStretch => f.write_str(
-                "the stored key names stretching parameters outside what is accepted, and was                  refused before anything was derived",
+                "the stored key names stretching parameters outside what is accepted, and was \
+                 refused before anything was derived",
             ),
             Self::NoSigningKey => {
                 f.write_str("this device holds no signing key: it is a member of this network")

@@ -299,6 +299,17 @@ fn status_of(network: &Network) -> Block {
     if let Some(why) = &network.names_withheld {
         block.line("names", format!("not answered on this device: {why}; addresses still work"));
     }
+    // Who may open towards whom is limited, and which groups this device is
+    // judged by (`access-control`).
+    if network.policy {
+        block.line(
+            "access",
+            "limited by the network's policy: `peerfectly policy show` says who may open what",
+        );
+    }
+    if !network.groups.is_empty() {
+        block.line("groups", network.groups.join(", "));
+    }
     // Where **this** device keeps the key that signs for this network. Never
     // said about a peer: this device cannot see how somebody else holds theirs.
     block.line("signing key", network.custody);
@@ -365,6 +376,16 @@ fn entry_for(peer: &Peer) -> Block {
     // device that is there and one that was.
     block.line("reachable", format!("{reached} ({})", peer.standing));
     block.line("contact", contact_of(&peer.last_contact));
+    if !peer.groups.is_empty() {
+        block.line("groups", peer.groups.join(", "));
+    }
+    match peer.policy_room {
+        Some(0) => {
+            block.line("light", "declared no room for the policy: admit it again to declare one")
+        }
+        Some(room) => block.line("light", format!("keeps up to {room} bytes of the policy")),
+        None => {}
+    }
     if !peer.name_resolves {
         block.line(
             "name",
@@ -541,6 +562,7 @@ mod tests {
 
     fn peer(name: &str, id: &str, reachable: bool) -> Peer {
         Peer {
+            groups: Vec::new(),
             name: name.to_owned(),
             name_resolves: true,
             id: id.to_owned(),
@@ -551,11 +573,14 @@ mod tests {
             standing: Standing::Current,
             last_contact: Contact::NoneRecorded,
             admin: false,
+            policy_room: None,
         }
     }
 
     fn network(label: &str, peers: Vec<Peer>) -> Network {
         Network {
+            policy: false,
+            groups: Vec::new(),
             label: label.to_owned(),
             tunnel: Tunnel::Up,
             standing: Standing::Current,
@@ -618,6 +643,26 @@ mod tests {
         }
         let drawn = report.to_string();
         assert!(drawn.contains("a revocation does not bind on a device cut off"), "{drawn}");
+    }
+
+    /// **A policy and the groups are said** (`access-control`): this device's
+    /// in `status`, each peer's in `peers`.
+    #[test]
+    fn a_policy_and_groups_are_said() {
+        let mut report = two_networks();
+        assert!(!report.to_string().contains("limited by the network's policy"));
+        if let Some(casa) = report.networks.first_mut() {
+            casa.policy = true;
+            casa.groups = vec!["role:controller".to_owned(), "site:milano".to_owned()];
+            if let Some(peer) = casa.peers.first_mut() {
+                peer.groups = vec!["role:sensore".to_owned()];
+            }
+        }
+        let drawn = report.to_string();
+        assert!(drawn.contains("limited by the network's policy"), "{drawn}");
+        assert!(drawn.contains("role:controller, site:milano"), "{drawn}");
+        let peers = report.peers(None).to_string();
+        assert!(peers.contains("role:sensore"), "{peers}");
     }
 
     /// **Names not answered here are said, with why** (F-26).

@@ -348,3 +348,125 @@ async fn a_packet_crosses_a_boards_session_both_ways() {
     let received = tokio::time::timeout(PATIENCE, accepted.recv_packet()).await.unwrap().unwrap();
     assert_eq!(received, b"a small packet from the board".to_vec());
 }
+
+/// The access policy on a board (`access-control`): holding the proved leaves
+/// of its own group in its store, taken in pieces, the member allows a
+/// controller what the leaf says, and a device in no group nothing.
+#[test]
+fn a_board_allows_what_its_own_policy_leaves_say() {
+    use light_node::member::Member;
+    use roster::leaf::{Group, SettingsChange};
+    use roster::policy::{
+        Entry, MemoryStore, Piece, PolicyChange, PolicyLeaf, Source, Taken, Taking,
+    };
+    use roster::types::OperationBody;
+
+    let group = |name: &str| Group::new(name).unwrap();
+    let grouped = |device, name: &str| OperationBody::SetDevice {
+        device,
+        change: SettingsChange { groups: Some(vec![group(name)]), ..SettingsChange::default() },
+    };
+    let network = Network::found_with(None, &|joiner, third| {
+        let entry = Entry::new(
+            Source::Group(group("role:controller")),
+            vec![],
+            vec!["tcp 80".parse().unwrap()],
+        )
+        .unwrap();
+        let leaf = PolicyLeaf::new(vec![entry]).unwrap();
+        // And towards every device, the admins on SSH.
+        let admins =
+            Entry::new(Source::Group(Group::admins()), vec![], vec!["tcp 22".parse().unwrap()])
+                .unwrap();
+        let everyone = PolicyLeaf::new(vec![admins]).unwrap();
+        vec![
+            grouped(joiner.device_id(), "role:sensore"),
+            grouped(third.device_id(), "role:controller"),
+            OperationBody::SetPolicy(
+                PolicyChange::new(vec![
+                    (Group::everyone(), Some(everyone)),
+                    (group("role:sensore"), Some(leaf)),
+                ])
+                .unwrap(),
+            ),
+        ]
+    });
+    let own = network.evidence.get(&network.joiner.device_id()).unwrap().clone();
+    let shown = Shown::from_bytes(&own).unwrap();
+    let mut params = network.state.params.clone();
+    let policy = params.policy.clone().unwrap();
+    params.policy = Some(policy.pruned());
+    let mut board = LightMember::new(
+        Evidence { leaf: shown.leaf, proof: shown.proof, root: network.root.clone() },
+        params,
+        DEFAULT_BUDGET,
+    )
+    .unwrap();
+    board.learn_shown(network.evidence.get(&network.third.device_id()).unwrap()).unwrap();
+    // Its leaves, taken in pieces as a full member hands them, into a board's
+    // room.
+    let mut store = MemoryStore::new(32_744);
+    let key = board.policy_key().unwrap();
+    let mut taking = Taking::new(&mut store, key, board.destinations()).unwrap();
+    while let Some((destination, from)) = taking.next_ask() {
+        match (policy.leaf(&destination), from) {
+            (None, _) => taking.take(&mut store, Piece::NoLeaf(&destination)).unwrap(),
+            (Some(leaf), None) => {
+                let head = roster::policy::leaf_head(leaf, &policy.prove(&destination).unwrap());
+                taking.take(&mut store, Piece::Head(&destination, &head)).unwrap();
+            }
+            (Some(leaf), Some(from)) => {
+                let entries = roster::policy::leaf_entries(leaf, usize::from(from), 1_536);
+                taking.take(&mut store, Piece::Entries(&entries)).unwrap();
+            }
+        }
+    }
+    assert!(matches!(taking.finish(&mut store), Taken::Held { .. }));
+
+    let walks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let store = Walked { store, walks: walks.clone() };
+    let member = Member::with_store(board, Box::new(store), ConvessoKeys, Limits::LEAST);
+    let controller = member.allowance_of(&network.third.device_id());
+    assert!(controller.tcp(80) && !controller.tcp(22), "{controller:?}");
+    // The founder, in no group, is an admin: the leaf of `*` lets it in on SSH.
+    let founder = member.allowance_of(&network.founder.device_id());
+    assert!(founder.tcp(22) && !founder.tcp(80), "{founder:?}");
+    // One walk of the store for each set of groups the peers are in: the
+    // controller's and the admins'.
+    assert_eq!(walks.load(std::sync::atomic::Ordering::Relaxed), 2);
+}
+
+/// A board's store that counts the walks made of it: each begins by reading
+/// the first leaf's head.
+#[derive(Debug)]
+struct Walked {
+    store: roster::policy::MemoryStore,
+    walks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl roster::policy::PolicyStore for Walked {
+    fn room(&self) -> usize {
+        self.store.room()
+    }
+    fn held(&self) -> Option<roster::policy::StoreKey> {
+        self.store.held()
+    }
+    fn len(&self) -> usize {
+        self.store.len()
+    }
+    fn read(&mut self, offset: usize, out: &mut [u8]) -> bool {
+        if offset == 0 {
+            self.walks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.store.read(offset, out)
+    }
+    fn begin(&mut self) -> bool {
+        self.store.begin()
+    }
+    fn append(&mut self, bytes: &[u8]) -> bool {
+        self.store.append(bytes)
+    }
+    fn commit(&mut self, key: roster::policy::StoreKey) -> bool {
+        self.store.commit(key)
+    }
+}

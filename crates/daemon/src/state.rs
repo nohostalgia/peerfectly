@@ -117,6 +117,13 @@ impl Paths {
         self.root.join("light.member")
     }
 
+    /// The policy leaves a light member holds, as the pieces a full member
+    /// handed them: proved again at every start (`policy_store`).
+    #[must_use]
+    pub fn light_policy(&self) -> PathBuf {
+        self.root.join("light.policy")
+    }
+
     /// The pieces of the batches the roster holds, beside its log.
     ///
     /// Not in the log itself: a piece is not an operation, and the log is

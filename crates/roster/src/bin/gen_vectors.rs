@@ -353,6 +353,20 @@ fn body_of(op_type: OperationType) -> OperationBody {
             )
             .expect("a header"),
         ),
+        OperationType::SetPolicy => OperationBody::SetPolicy(roster::policy::PolicyChange::one(
+            roster::leaf::Group::new("role:controller").expect("a group"),
+            Some(
+                roster::policy::PolicyLeaf::new(vec![
+                    roster::policy::Entry::new(
+                        roster::policy::Source::parse("role:sensore").expect("a source"),
+                        vec!["site".to_owned()],
+                        vec!["tcp 1883".parse().expect("a range")],
+                    )
+                    .expect("an entry"),
+                ])
+                .expect("a leaf"),
+            ),
+        )),
     }
 }
 
@@ -792,6 +806,50 @@ fn build_negatives() -> Vec<Negative> {
         let mut core = Vec::new();
         core.push(0xa7);
         push_rest_of_core_head(&mut core, &good_core, &body, "ed25519", "add_device");
+        core.push(0x80);
+        assemble_operation(&core, &good_signature)
+    });
+
+    // --- The access policy ------------------------------------------------
+    decode_case("a set_network carrying the policy", "invalid_value", {
+        // Parameters written out whole, as a state carries them: the policy is
+        // only ever set by set_policy, so no operation's parameters carry it.
+        let mut policed = params();
+        policed.policy = roster::policy::Policy::of(std::collections::BTreeMap::from([(
+            roster::leaf::Group::new("role:controller").expect("a group"),
+            roster::policy::PolicyLeaf::new(vec![
+                roster::policy::Entry::new(roster::policy::Source::Everyone, vec![], vec![])
+                    .expect("an entry"),
+            ])
+            .expect("a leaf"),
+        )]));
+        let body = policed.to_bytes();
+        let mut core = Vec::new();
+        core.push(0xa7);
+        push_rest_of_core_head(&mut core, &good_core, &body, "ed25519", "set_network");
+        core.push(0x80);
+        assemble_operation(&core, &good_signature)
+    });
+    decode_case("a policy entry carrying destination ranges", "invalid_value", {
+        // {leaves: [{group: "x", entries: [{dst: [], from: "*", same: [], ports: []}]}]}
+        let mut body = vec![0xa1];
+        push_text(&mut body, "leaves");
+        body.extend_from_slice(&[0x81, 0xa2]);
+        push_text(&mut body, "group");
+        push_text(&mut body, "x");
+        push_text(&mut body, "entries");
+        body.extend_from_slice(&[0x81, 0xa4]);
+        push_text(&mut body, "dst");
+        body.push(0x80);
+        push_text(&mut body, "from");
+        push_text(&mut body, "*");
+        push_text(&mut body, "same");
+        body.push(0x80);
+        push_text(&mut body, "ports");
+        body.push(0x80);
+        let mut core = Vec::new();
+        core.push(0xa7);
+        push_rest_of_core_head(&mut core, &good_core, &body, "ed25519", "set_policy");
         core.push(0x80);
         assemble_operation(&core, &good_signature)
     });
@@ -1248,15 +1306,90 @@ fn build_merges() -> Vec<Merge> {
     let mut anchored = params();
     anchored.anchors = vec![seed_device_id(9)];
     chain.op("anchors", 1, &["add9"], OperationBody::SetNetwork(anchored));
-    let mut policed = params();
-    policed.policy = vec![roster::parameters::Rule {
-        from: roster::leaf::Group::new("sensori").expect("a group"),
-        to: roster::leaf::Group::new("controller").expect("a group"),
-    }];
-    chain.op("policy", 9, &["add9"], OperationBody::SetNetwork(policed));
+    let mut windowed = params();
+    windowed.snapshot_window = 86_400;
+    chain.op("window", 9, &["add9"], OperationBody::SetNetwork(windowed));
     out.push(merge_vector(
         "concurrent changes to different parameters both stand",
         "parameters-per-leaf",
+        &chain,
+    ));
+
+    // The policy: two admins change the leaves of two destinations at once,
+    // and both stand; two change one destination's leaf, and the tie-break
+    // keeps one.
+    let policy_leaf = |from: &str, port: &str| -> Option<roster::policy::PolicyLeaf> {
+        Some(
+            roster::policy::PolicyLeaf::new(vec![
+                roster::policy::Entry::new(
+                    roster::policy::Source::parse(from).expect("a source"),
+                    vec![],
+                    vec![port.parse().expect("a range")],
+                )
+                .expect("an entry"),
+            ])
+            .expect("a leaf"),
+        )
+    };
+    let destination = |name: &str| roster::leaf::Group::new(name).expect("a group");
+    let mut chain = Chain::new();
+    chain.genesis("g", 1);
+    chain.founder_op(
+        "add9",
+        &["g"],
+        OperationBody::AddDevice(device(9, "other-admin", Role::Admin)),
+    );
+    chain.op(
+        "controller",
+        1,
+        &["add9"],
+        OperationBody::SetPolicy(roster::policy::PolicyChange::one(
+            destination("role:controller"),
+            policy_leaf("role:sensore", "tcp 1883"),
+        )),
+    );
+    chain.op(
+        "printer",
+        9,
+        &["add9"],
+        OperationBody::SetPolicy(roster::policy::PolicyChange::one(
+            destination("role:stampante"),
+            policy_leaf("*", "tcp 9100"),
+        )),
+    );
+    out.push(merge_vector(
+        "concurrent changes to two policy leaves both stand",
+        "policy-per-leaf",
+        &chain,
+    ));
+    let mut chain = Chain::new();
+    chain.genesis("g", 1);
+    chain.founder_op(
+        "add9",
+        &["g"],
+        OperationBody::AddDevice(device(9, "other-admin", Role::Admin)),
+    );
+    chain.op(
+        "first",
+        1,
+        &["add9"],
+        OperationBody::SetPolicy(roster::policy::PolicyChange::one(
+            destination("role:controller"),
+            policy_leaf("role:sensore", "tcp 1883"),
+        )),
+    );
+    chain.op(
+        "second",
+        9,
+        &["add9"],
+        OperationBody::SetPolicy(roster::policy::PolicyChange::one(
+            destination("role:controller"),
+            policy_leaf("role:admin", "tcp 22"),
+        )),
+    );
+    out.push(merge_vector(
+        "concurrent changes to one policy leaf keep one",
+        "policy-per-leaf",
         &chain,
     ));
 

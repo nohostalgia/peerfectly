@@ -169,6 +169,10 @@ pub enum Line {
         attestation: [u8; 32],
         /// Its serial.
         serial: Vec<u8>,
+        /// The bytes of policy leaves it keeps, where it says (`access-control`
+        /// D16): a board from before says nothing, and is taken as keeping
+        /// none.
+        room: Option<u32>,
     },
     /// What a station gives.
     Provision(Given),
@@ -200,7 +204,15 @@ impl Line {
                         return None;
                     }
                     let serial = hex::decode(words.next()?)?;
-                    Some(Self::Keys { signing, transport, attestation, serial })
+                    let room = match words.next() {
+                        None => None,
+                        Some("room") => Some(words.next()?.parse::<u32>().ok()?),
+                        Some(_) => return None,
+                    };
+                    if words.next().is_some() {
+                        return None;
+                    }
+                    Some(Self::Keys { signing, transport, attestation, serial, room })
                 }
                 "taken" => Some(Self::Taken(hex::decode(words.next()?)?.try_into().ok()?)),
                 "refused" => {
@@ -221,13 +233,19 @@ impl Line {
     #[must_use]
     pub fn text(&self) -> String {
         match self {
-            Self::Keys { signing, transport, attestation, serial } => alloc::format!(
-                "peerfectly-board {VERSION} keys {} {} {} serial {}",
-                hex::encode(signing),
-                hex::encode(transport),
-                hex::encode(attestation),
-                hex::encode(serial)
-            ),
+            Self::Keys { signing, transport, attestation, serial, room } => {
+                let mut line = alloc::format!(
+                    "peerfectly-board {VERSION} keys {} {} {} serial {}",
+                    hex::encode(signing),
+                    hex::encode(transport),
+                    hex::encode(attestation),
+                    hex::encode(serial)
+                );
+                if let Some(room) = room {
+                    line.push_str(&alloc::format!(" room {room}"));
+                }
+                line
+            }
             Self::Provision(given) => {
                 alloc::format!("peerfectly-provision {VERSION} {}", hex::encode(&given.to_bytes()))
             }
@@ -237,5 +255,34 @@ impl Line {
             Self::Refused(why) => alloc::format!("peerfectly-board {VERSION} refused {why}"),
             Self::Forget => alloc::format!("peerfectly-forget {VERSION}"),
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "a test reports failure by panicking")]
+mod tests {
+    use super::*;
+
+    /// A board says the room it keeps for policy leaves at the end of its keys
+    /// line; a board from before says nothing, and reads as keeping none
+    /// (`access-control` D16).
+    #[test]
+    fn a_keys_line_says_its_room_or_nothing() {
+        let keys = |room| Line::Keys {
+            signing: [1; 32],
+            transport: [2; 32],
+            attestation: [3; 32],
+            serial: alloc::vec![9, 9],
+            room,
+        };
+        for room in [None, Some(32_744)] {
+            let line = keys(room).text();
+            assert_eq!(Line::parse(&line), Some(keys(room)), "{line}");
+        }
+        let before = keys(None).text();
+        assert!(!before.contains("room"), "the line a board always said: {before}");
+        assert_eq!(Line::parse(&alloc::format!("{before} room lots")), None);
+        assert_eq!(Line::parse(&alloc::format!("{before} room 5 more")), None);
+        assert_eq!(Line::parse(&alloc::format!("{before} other 5")), None);
     }
 }
