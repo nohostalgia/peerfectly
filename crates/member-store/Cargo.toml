@@ -9,7 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 roster = { path = "../roster" }
-redb = "=5.0.0"
+redb = "=5.0.1"
 
 [dev-dependencies]
 tempfile.workspace = true
