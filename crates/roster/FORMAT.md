@@ -858,7 +858,7 @@ SignedSnapshot = { "sig": bstr(64), "body": bstr }
 | `root` | The state root (§34) |
 | `heads` | The covered set: every causal ancestor of these, with the heads themselves |
 | `depths` | The causal depth of each head |
-| `delta` | The devices whose leaves differ from the first root it follows: what a light member looks at for revocations |
+| `delta` | The devices whose leaves differ from any root it follows: what a light member looks at for revocations |
 | `signer` | Who signed, with its proof against the first root in `previous`, or against `root` itself when there is none: an admin's device leaf and its membership proof (§35), or the founder's keys and the proof of the `founder` leaf in the parameters tree beside the devices tree's root |
 | `author` | The key id that signed |
 | `network` | So a root cannot be lifted between networks |
@@ -941,6 +941,17 @@ lighter root is not an error (`Lighter`), and it is not passed on.
 Revocations are the exception a light member keeps: a revocation in the `delta`
 of any validly signed root applies at once, even from a sibling that loses, and
 stays until a root that covers it is adopted.
+
+**The next root joins the siblings.** A full member keeps the valid roots lighter
+than the one it holds that its root does not follow — at most 31, beside the
+root held and across a restart — and serves them before the roots after one
+asked for. The next root its admin signs follows the root held and every
+sibling it keeps: `previous` names them all, in root order; the signer is proved
+in the first of them, so a sibling first in that order that does not prove the
+signer is left out; and `delta` names every device whose leaf in any root it
+follows it no longer holds as it was. A member on either branch finds in it
+what the other changed, and lets the sibling's revocations go once it adopts
+it. Nothing else joins branches: every other root follows one root.
 
 Rollback is what the old sequence rule was for, and it does not return: an old
 root is lighter than the one a node holds, so it changes nothing there.
@@ -1258,3 +1269,80 @@ once. Revoking an admin keeps that admin's whole batches as ancestors, so they
 stand; what the revocation is concurrent with — the admin's batches held only by
 their header, and its acts resting on another's recent batch — is voided, and is
 reported before signing.
+
+# A light member
+
+## 39. The root as a stream
+
+A member holding little memory reads a root in pieces and never holds it whole.
+What it is handed is the root's **stream**: the bytes of the signed root in an
+order it can verify as they come.
+
+```text
+stream  = sig (64) || u16be(len) || head || entries
+head    = the body with the entries of `delta` left out
+entries = the entries of `delta`, in order, 34 bytes each: 0x58 0x20 || device id
+```
+
+The body is the head up to `delta`'s array header, then the entries, then the
+rest of the head: exactly the bytes that were signed. Nothing signed changes,
+and a full member makes the stream of any root it holds. The entries' count and
+place are read from the head itself: its array header says how many, and where
+decoding the head meets that header is where they were left out.
+
+A reader takes the head first and decodes it with every bound and check §22
+makes, then opens the signature's check with the key `author` names. For
+ed25519 it first makes the checks a stream verifier leaves out and §9's strict
+profile makes: `R` decompresses and is not of small order, the key is not of
+small order; `s` reduced is checked as the signature is read. For P-256 the
+SHA-256 digest is taken in pieces, high `s` refused as in §9. It takes the signing
+input up to the entries (§23), each entry as it comes — an id, strictly after
+the one before, kept only where it names a device the reader keeps — and the
+rest of the body, then checks the signature over everything. A root is offered
+to the member only then; a stream that fails anywhere leaves nothing.
+
+A head is bounded by the limits of §10 and §22, every field at its longest:
+`MAX_ROOT_HEAD` adds them up (`roster::limits`), and a head over it is refused. A
+board gives a head less room still, 6 KiB; a real head is a few hundred bytes
+and its signer's proof.
+
+**A stream is named by its signed bytes.** Its id is the BLAKE3 hash of the
+signing input (§23). A state root may be signed twice — two admins, or an act
+that changed nothing a leaf holds — so pieces are asked under the stream's id,
+and a reader asked for one stream reads no other. A root is told of by its
+**name**: its state root and its stream's id, 64 bytes.
+
+## 40. What a light member keeps
+
+```text
+LightMember = { "own": bstr, "view": View, "peers": [ Known ... ],
+                "params": NetworkParams, "contact": DeviceLeaf, "network": bstr(32) }
+own         = Shown / Evidence / { "keys": [ KeyEntry ... ] }
+Shown       = { "leaf": DeviceLeaf, "proof": MembershipProof, "against": bstr(32) }
+View        = { "aside": [ Remembered ... ], "chain": [ Remembered ... ],
+                "budget": uint, "network": bstr(32), ? "partial": [ Partly ... ],
+                ? "signers": [ bstr(32) ... ], "unjoined": [ { "root", "device" } ... ] }
+Remembered  = { "root": bstr(32), "delta": [ bstr(32) ... ], ? "partial": [ bstr(32) ... ],
+                "previous": [ bstr(32) ... ], "generation": uint }
+Partly      = { "root": bstr(32), "covered": [ bstr(32) ... ] }
+```
+
+- **Its own root by its hash.** `own` is its leaf, its proof and the hash of the
+  root they rest on (`Shown`), never that root's bytes. One kept before this was
+  `Evidence`, the root's bytes in it: read once, and kept as `Shown` from then on.
+  A member awaiting its admission keeps the keys it made.
+- **Deltas kept in part.** A root read in pieces keeps of its `delta` the entries
+  of the devices the member knew: itself, its contact, its peers, and the admins
+  it saw sign a root (`signers`, at most 16). Where that left any entry out, the
+  remembered root's `partial` lists the devices it was kept for, and the delta
+  tells only of them. A device it was not kept for, proving against a root before
+  it, is asked to renew; while a root set aside kept so is not joined (`partial`
+  of the view), such a device is not accepted at all. A root whose signer such a
+  delta tells nothing of is set aside, its revocations held, and not followed.
+- **Peers in the order learned.** `peers` lists the peers it checked, the one
+  learned least recently first, each once. A member keeps as many as it is told
+  (a board 8, a computer 64) and forgets the first past that; the bound is not
+  kept with it. One kept before held them by device, and reads back in that
+  order.
+- **Read back as it was.** `partial` and `signers` are absent where empty, and in
+  a view kept before them: such a view holds its deltas whole, as it did.

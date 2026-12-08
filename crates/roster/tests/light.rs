@@ -445,3 +445,208 @@ fn a_root_signed_by_a_key_that_is_not_the_founders_is_refused() {
     .unwrap();
     assert_eq!(view.offer(&stale), RootOutcome::Refused(RootRefusal::SignerNotProved));
 }
+
+// ---------------------------------------------------------------------------
+// Deltas kept in part (`light-streaming` D4)
+// ---------------------------------------------------------------------------
+
+/// `root` as a light member reads it in pieces keeping its delta only for
+/// `keep`: partial where that leaves any entry out.
+fn read_for(root: &Snapshot, keep: &[roster::id::DeviceId]) -> roster::stream::ReadRoot {
+    let mut kept = root.clone();
+    kept.delta.retain(|device| keep.contains(device));
+    let mut covered = keep.to_vec();
+    covered.sort_unstable();
+    covered.dedup();
+    let covered = (kept.delta.len() < root.delta.len()).then_some(covered);
+    roster::stream::ReadRoot { root: kept, covered, stream: [0; 32] }
+}
+
+/// A root covering both `one` and `other`, following both, signed by `seed`:
+/// what joins two branches, as a full member signs it.
+fn joining(
+    history: &History,
+    labels: [&str; 2],
+    seed: u8,
+    one: (&Snapshot, &RosterState),
+    other: (&Snapshot, &RosterState),
+) -> (Snapshot, RosterState) {
+    let covered = history.covered_dag(&labels);
+    let state = derive(&covered).unwrap();
+    let heads: Vec<_> = labels.iter().map(|label| history.id(label)).collect();
+    let depths = heads.iter().map(|id| covered.depth(covered.position(id).unwrap())).collect();
+    let root =
+        Snapshot::joining(&state, Covering { heads, depths }, signer(seed).key_id(), &[one, other])
+            .unwrap();
+    (root, state)
+}
+
+/// **A peer unknown at a partial delta renews its proof**: against the root
+/// before, its standing is not known; against the partial root or later, it
+/// is judged as ever. A device the delta was kept for is judged in full.
+#[test]
+fn a_peer_unknown_at_a_partial_delta_renews_its_proof() {
+    let mut history = founded();
+    let (first, first_state) = root_at(&history, "m3", 1, None);
+    let mut view = LightView::starting_from(&first, 16);
+    history.op(
+        "rename3",
+        1,
+        &["m3"],
+        OperationBody::Rename { device: device_id(3), name: "cam".into() },
+    );
+    let (second, second_state) = root_at(&history, "rename3", 1, Some((&first, &first_state)));
+    let read = read_for(&second, &[device_id(9), device_id(1)]);
+    assert!(read.covered.is_some(), "kept in part");
+    assert_eq!(view.offer_read(&read), RootOutcome::Adopted);
+
+    assert_eq!(judged(&view, &first_state, 2), ProofVerdict::Renew, "unknown at the partial root");
+    assert_eq!(judged(&view, &second_state, 2), ProofVerdict::Accepted, "renewed, it is accepted");
+    assert_eq!(judged(&view, &first_state, 9), ProofVerdict::Accepted, "kept for: judged in full");
+    assert_eq!(
+        judged(&view, &first_state, 3),
+        ProofVerdict::Renew,
+        "named but not kept for: renewed, then judged by the leaf it holds now"
+    );
+}
+
+/// **A known peer named in a partial delta is refused**, against any root
+/// before it.
+#[test]
+fn a_known_peer_named_in_a_partial_delta_is_refused() {
+    let mut history = founded();
+    let (first, first_state) = root_at(&history, "m3", 1, None);
+    let mut view = LightView::starting_from(&first, 16);
+    history.op(
+        "revoke2",
+        1,
+        &["m3"],
+        OperationBody::RevokeDevice { device: device_id(2), reason: "stolen".into() },
+    );
+    history.op(
+        "rename3",
+        1,
+        &["revoke2"],
+        OperationBody::Rename { device: device_id(3), name: "cam".into() },
+    );
+    let (second, _) = root_at(&history, "rename3", 1, Some((&first, &first_state)));
+    assert_eq!(second.delta.len(), 2);
+    let read = read_for(&second, &[device_id(2)]);
+    assert_eq!(read.root.delta, vec![device_id(2)]);
+    assert_eq!(view.offer_read(&read), RootOutcome::Adopted);
+    assert_eq!(judged(&view, &first_state, 2), ProofVerdict::Refused);
+    assert_eq!(view.standing(&device_id(2), &first.root), ProofVerdict::Refused);
+}
+
+/// **A device unknown when a partial sibling was read waits for the join**:
+/// not accepted at all, whatever root its proof is against, until a root
+/// following that sibling is adopted.
+#[test]
+fn a_device_unknown_when_a_partial_sibling_was_read_waits_for_the_join() {
+    let mut history = founded();
+    let (base, base_state) = root_at(&history, "m3", 1, None);
+    history.op(
+        "revoke2",
+        1,
+        &["m3"],
+        OperationBody::RevokeDevice { device: device_id(2), reason: "stolen".into() },
+    );
+    history.op(
+        "rename3",
+        9,
+        &["m3"],
+        OperationBody::Rename { device: device_id(3), name: "cam".into() },
+    );
+    let revoking = root_at(&history, "revoke2", 1, Some((&base, &base_state)));
+    let renaming = root_at(&history, "rename3", 9, Some((&base, &base_state)));
+    let (heavier, lighter) =
+        if (revoking.0.generation, revoking.0.root) > (renaming.0.generation, renaming.0.root) {
+            (&revoking, &renaming)
+        } else {
+            (&renaming, &revoking)
+        };
+
+    let mut view = LightView::starting_from(&base, 16);
+    assert_eq!(view.offer(&heavier.0), RootOutcome::Adopted);
+    let read = read_for(&lighter.0, &[device_id(1), device_id(9)]);
+    assert!(read.covered.is_some());
+    assert_eq!(view.offer_read(&read), RootOutcome::KeptAside);
+
+    // Device 3 stays a member on both branches; whether the lighter one
+    // changed it is not known here.
+    let device = device_id(3);
+    let leaf = heavier.1.leaf(&device).unwrap();
+    let proof = MembershipProof::of(&heavier.1, &device).unwrap();
+    assert_eq!(view.judge(&leaf, &proof, &heavier.0.root), ProofVerdict::Refused, "it waits");
+    assert_eq!(
+        judged(&view, &heavier.1, 9),
+        ProofVerdict::Accepted,
+        "a device the sibling's delta was kept for is judged as ever"
+    );
+
+    let (joined, joined_state) = joining(
+        &history,
+        ["revoke2", "rename3"],
+        1,
+        (&revoking.0, &revoking.1),
+        (&renaming.0, &renaming.1),
+    );
+    assert_eq!(view.offer(&joined), RootOutcome::Adopted);
+    assert_eq!(judged(&view, &joined_state, 3), ProofVerdict::Accepted, "joined: judged as ever");
+    assert_eq!(view.standing(&device_id(2), &base.root), ProofVerdict::Refused, "revoked");
+}
+
+/// A root whose signer a delta kept in part tells nothing about is set aside,
+/// its revocations held, and never followed, however heavy; a root following
+/// it, signed by an admin the delta was kept for, brings it back.
+#[test]
+fn a_root_whose_signer_a_partial_delta_tells_nothing_about_is_not_followed() {
+    let mut history = founded();
+    let (base, base_state) = root_at(&history, "m3", 1, None);
+    history.op(
+        "rename3",
+        1,
+        &["m3"],
+        OperationBody::Rename { device: device_id(3), name: "cam".into() },
+    );
+    history.op(
+        "revoke2",
+        9,
+        &["m3"],
+        OperationBody::RevokeDevice { device: device_id(2), reason: "stolen".into() },
+    );
+    let (renamed, _) = root_at(&history, "rename3", 1, Some((&base, &base_state)));
+    let (revoking, revoking_state) = root_at(&history, "revoke2", 9, Some((&base, &base_state)));
+
+    let mut view = LightView::starting_from(&base, 16);
+    // Kept for admin 1 and device 2: nothing said about admin 9.
+    let read = read_for(&renamed, &[device_id(1), device_id(2)]);
+    assert!(read.covered.is_some());
+    assert_eq!(view.offer_read(&read), RootOutcome::Adopted);
+
+    assert_eq!(view.offer(&revoking), RootOutcome::KeptAside, "admin 9 may have been revoked");
+    assert_eq!(view.current(), Some(renamed.root), "never followed while unknown");
+    assert_eq!(view.standing(&device_id(2), &base.root), ProofVerdict::Refused, "revocation held");
+
+    // Admin 1, whom the partial delta was kept for, goes on from it.
+    history.op(
+        "onward",
+        1,
+        &["revoke2"],
+        OperationBody::Rename { device: device_id(3), name: "camera-2".into() },
+    );
+    let (onward, onward_state) = root_at(&history, "onward", 1, Some((&revoking, &revoking_state)));
+    assert_eq!(view.offer(&onward), RootOutcome::Switched);
+    assert_eq!(view.current(), Some(onward.root));
+    assert!(view.signers().contains(&device_id(9)) && view.signers().contains(&device_id(1)));
+    // The branch left goes aside kept in part: what it did to device 3 is
+    // not known, and device 3 waits for the root joining it.
+    assert_eq!(judged(&view, &onward_state, 3), ProofVerdict::Refused);
+    let (renamed_state, joined_labels) =
+        (derive(&history.covered_dag(&["rename3"])).unwrap(), ["onward", "rename3"]);
+    let (joined, joined_state) =
+        joining(&history, joined_labels, 1, (&onward, &onward_state), (&renamed, &renamed_state));
+    assert_eq!(view.offer(&joined), RootOutcome::Adopted);
+    assert_eq!(judged(&view, &joined_state, 3), ProofVerdict::Accepted);
+    assert_eq!(judged(&view, &onward_state, 3), ProofVerdict::Refused, "its older leaf is named");
+}

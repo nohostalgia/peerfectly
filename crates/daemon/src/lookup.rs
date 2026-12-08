@@ -1,6 +1,11 @@
 //! A full member's half of lookups: whom its state names, and what it hands a
 //! light member that asks what it stands on. The messages, and what the asker
 //! believes of an answer, are `light_node::lookup`'s.
+//!
+//! A light member on a session of version 5 is handed nothing it must hold
+//! whole: members as `Shown` (a leaf, its proof, the root's hash), roots by
+//! their names and in pieces, a footing cut to its frame (`light-streaming`).
+//! One on version 4 is answered as that version was.
 
 pub use light_node::lookup::*;
 
@@ -21,8 +26,58 @@ pub fn resolve(state: &RosterState, query: &Query) -> Option<DeviceId> {
             router.member_at(*address)
         }
         Query::Ipv4(address) => tunnel::Ipv4Holdings::of_state(state).holder(*address),
-        Query::RootsAfter(_) | Query::Footing(..) | Query::Policy { .. } => None,
+        Query::RootsAfter(_) | Query::Footing(..) | Query::Policy { .. } | Query::Root { .. } => {
+            None
+        }
     }
+}
+
+/// A signed root, by its name: its state root and the id of its stream.
+#[must_use]
+pub fn named_of(signed: &[u8]) -> Option<Named> {
+    let raw = roster::snapshot::RawSnapshot::decode(signed).ok()?;
+    let body = raw.body();
+    let stream = roster::stream::stream_id(&body.network, raw.body_bytes());
+    Some(Named { root: body.root, stream })
+}
+
+/// What a full member holding `roster` pushes `device`, a light member, with
+/// the root `named`: its own leaf and proof against that root, as `Shown`
+/// bytes, where that is the root held and its state is kept here; empty
+/// otherwise (`light-streaming` D8). Never a copy of the state: it is made for
+/// every light member after every act.
+#[must_use]
+pub fn pushed_shown(roster: &roster::roster::Roster, device: &DeviceId, named: &Named) -> Vec<u8> {
+    roster
+        .held_shown_for(device)
+        .filter(|shown| shown.against == named.root)
+        .map_or_else(Vec::new, |shown| shown.to_bytes())
+}
+
+/// The roots `roster` took after `since`, by their names, as many from the
+/// oldest as fit `room` (version 5).
+#[must_use]
+pub fn named_after(roster: &roster::roster::Roster, since: &[u8; 32], room: usize) -> Vec<u8> {
+    let names: Vec<Named> = roster
+        .roots_named_after(since)
+        .into_iter()
+        .map(|(root, stream)| Named { root, stream })
+        .collect();
+    encode_named(&names, room)
+}
+
+/// A piece of the stream `stream` of a root `roster` holds, from `at` on, in
+/// at most `room` bytes; empty where it holds no such root, or `at` is past
+/// its end.
+#[must_use]
+pub fn root_piece(
+    roster: &roster::roster::Roster,
+    stream: &[u8; 32],
+    at: u32,
+    room: usize,
+) -> Vec<u8> {
+    let Ok(at) = usize::try_from(at) else { return Vec::new() };
+    roster.root_piece(stream, at, room).unwrap_or_default()
 }
 
 /// A piece of the policy leaf of `group` a full member holding `roster` hands
@@ -78,6 +133,18 @@ pub fn handed_evidence(
     asker: &DeviceId,
     recent: &dyn Fn(&DeviceId) -> bool,
 ) -> Vec<Vec<u8>> {
+    handed(roster, asker, recent, false)
+}
+
+/// [`handed_evidence`], each as `Shown` where `compact`: what a light member
+/// on a session of version 5 is handed.
+#[must_use]
+pub fn handed(
+    roster: &roster::roster::Roster,
+    asker: &DeviceId,
+    recent: &dyn Fn(&DeviceId) -> bool,
+    compact: bool,
+) -> Vec<Vec<u8>> {
     let copied;
     let state = match roster.held_state() {
         Some(state) => state,
@@ -108,7 +175,13 @@ pub fn handed_evidence(
     };
     crate::seeking::handed(asker, &anchors, &fulls, recent)
         .iter()
-        .map(|device| crate::snapshots::evidence_of(roster, device))
+        .map(|device| {
+            if compact {
+                crate::snapshots::shown_of(roster, device)
+            } else {
+                crate::snapshots::evidence_of(roster, device)
+            }
+        })
         .filter(|evidence| !evidence.is_empty())
         .collect()
 }
@@ -130,9 +203,23 @@ pub fn footing_of(
     held: Option<&[u8; 32]>,
     recent: &dyn Fn(&DeviceId) -> bool,
 ) -> Vec<u8> {
+    footing_for(roster, asker, held, recent, false, usize::MAX)
+}
+
+/// [`footing_of`], its full members as `Shown` where `compact`, in at most
+/// `room` bytes: the full members cut to what fits (version 5).
+#[must_use]
+pub fn footing_for(
+    roster: &roster::roster::Roster,
+    asker: &DeviceId,
+    held: Option<&[u8; 32]>,
+    recent: &dyn Fn(&DeviceId) -> bool,
+    compact: bool,
+    room: usize,
+) -> Vec<u8> {
     let answer = |footing: Footing| {
         let digest = footing.digest();
-        if held == Some(&digest) { digest.to_vec() } else { footing.encode() }
+        if held == Some(&digest) { digest.to_vec() } else { footing.encode_within(room) }
     };
     let footing = |state: &RosterState| {
         // The policy by its root: a light member keeps 32 bytes of it, and
@@ -143,7 +230,7 @@ pub fn footing_of(
         Footing {
             devices_root: state.devices.root(),
             params: params.to_bytes(),
-            fulls: handed_evidence(roster, asker, recent),
+            fulls: handed(roster, asker, recent, compact),
         }
     };
     // Read where it is kept: asked of a full member by every light member
@@ -223,6 +310,17 @@ mod tests {
         (roster, members)
     }
 
+    /// The footing a full member hands a light member on a session of
+    /// version 5: its full members as `Shown`, the form a light member takes.
+    fn footing_of(
+        roster: &Roster,
+        asker: &DeviceId,
+        held: Option<&[u8; 32]>,
+        recent: &dyn Fn(&DeviceId) -> bool,
+    ) -> Vec<u8> {
+        super::footing_for(roster, asker, held, recent, true, usize::MAX)
+    }
+
     fn light_for(roster: &Roster, device: &DeviceId) -> LightMember {
         LightMember::new(
             roster.evidence_for(device).unwrap(),
@@ -246,8 +344,8 @@ mod tests {
         ] {
             assert_eq!(resolve(&state, &query), Some(phone), "{query:?}");
             let mut light = light_for(&roster, &members.first().unwrap().device_id());
-            let evidence = roster.evidence_for(&phone).unwrap().to_bytes();
-            assert_eq!(take_answer(&mut light, &query, &evidence), Ok(phone));
+            let shown = roster.evidence_for(&phone).unwrap().shown().unwrap().to_bytes();
+            assert_eq!(take_answer(&mut light, &query, &shown), Ok(phone));
             assert!(light.state().devices.contains_key(&phone), "and learns it");
         }
     }
@@ -261,7 +359,7 @@ mod tests {
 
         // Asked for the phone, answered with the sensor's evidence: genuine, and
         // not what was asked.
-        let wrong = roster.evidence_for(&sensor).unwrap().to_bytes();
+        let wrong = roster.evidence_for(&sensor).unwrap().shown().unwrap().to_bytes();
         assert_eq!(
             take_answer(&mut light, &Query::Name("phone".into()), &wrong),
             Err(Refusal::NotAsked)
@@ -274,6 +372,38 @@ mod tests {
             take_answer(&mut light, &Query::Name("phone".into()), &[]),
             Err(Refusal::Unknown)
         );
+    }
+
+    /// **A root served in pieces reads back to the signed root** (`light-streaming`
+    /// 4.1): named among the roots after one, its stream asked piece by piece
+    /// within a board's room, and read and verified as a light member reads it;
+    /// a root no longer held is said so, by nothing.
+    #[test]
+    fn a_root_served_in_pieces_reads_back_to_the_signed_root() {
+        let (roster, _) = rooted();
+        let held = roster.snapshot().unwrap().to_bytes();
+        let names = decode_named(&named_after(&roster, &[0; 32], 4_000)).unwrap();
+        let named = *names.last().unwrap();
+        assert_eq!(Some(named), named_of(&held), "the root held, last");
+
+        let room = 300;
+        let mut reader =
+            roster::stream::RootReader::new(Some(named.stream), Vec::new(), usize::MAX);
+        let mut whole = Vec::new();
+        loop {
+            let at = u32::try_from(reader.taken()).unwrap();
+            let piece = root_piece(&roster, &named.stream, at, room);
+            if piece.is_empty() {
+                break;
+            }
+            assert!(piece.len() <= room);
+            whole.extend_from_slice(&piece);
+            reader.take(&piece).unwrap();
+        }
+        let read = reader.finish().expect("read whole, and verified");
+        assert_eq!(read.root.root, named.root);
+        assert_eq!(roster::stream::signed_of(&whole).unwrap(), held, "the signed root");
+        assert!(root_piece(&roster, &[9; 32], 0, room).is_empty(), "not held: nothing");
     }
 
     #[test]
@@ -548,7 +678,7 @@ mod tests {
         changed.suffix = "elsewhere.internal".into();
         footing.params = changed.to_bytes();
         for evidence in &mut footing.fulls {
-            let mut shown = roster::membership::Evidence::from_bytes(evidence).unwrap();
+            let mut shown = roster::membership::Shown::from_bytes(evidence).unwrap();
             shown.leaf.record.name = "intruder".into();
             *evidence = shown.to_bytes();
         }

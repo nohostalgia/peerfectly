@@ -131,6 +131,9 @@ pub struct Node {
     identity: Arc<NodeIdentity>,
     /// Roster reconciliation.
     syncer: Mutex<Syncer>,
+    /// The siblings of the root held last written beside it, by their state
+    /// roots: written again only when they change ([`Self::keep_siblings`]).
+    siblings_kept: std::sync::Mutex<Vec<[u8; 32]>>,
     /// Whether this network's roster can be confirmed, and who the admins are.
     ///
     /// Cached, and read on the path that carries every packet. Taking the
@@ -396,6 +399,7 @@ impl Node {
         Self {
             identity,
             syncer: Mutex::new(syncer),
+            siblings_kept: std::sync::Mutex::new(Vec::new()),
             carrying: watch::Sender::new(Arc::new(None)),
             transport: Mutex::new(None),
             replaced: tokio::sync::Notify::new(),
@@ -638,6 +642,13 @@ impl Node {
         // roster it has not yet decided whether to trust.
         if let Some((bytes, received_at)) = restored {
             let _restored = roster.restore_snapshot(&bytes, received_at);
+            // Then its siblings, lighter than it: kept again as siblings, the
+            // next root this node signs joining them, and checked as any root.
+            if let Some(paths) = &paths {
+                for sibling in crate::state::read_siblings(paths) {
+                    let _restored = roster.restore_snapshot(&sibling, received_at);
+                }
+            }
         }
         // The one that dated this roster first, then the one held: the held one
         // has the higher sequence, and where it is this device's own it is
@@ -1025,7 +1036,27 @@ impl Node {
                 light_node::engine::Output::Renewed => {
                     self.refresh_evidence().await;
                     // Its leaf may now say it is full.
-                    let _asked = self.begin_full().await;
+                    let _began = self.begin_full();
+                }
+                light_node::engine::Output::RootHeld(root) => {
+                    match root {
+                        Some(root)
+                            if self.becoming_full.load(std::sync::atomic::Ordering::SeqCst) =>
+                        {
+                            let _asked = self.ask_state_behind(root).await;
+                        }
+                        // Not had: asked again at the next renewal that
+                        // finds its leaf full.
+                        _ => {
+                            self.becoming_full.store(false, std::sync::atomic::Ordering::SeqCst);
+                            self.record(
+                                Severity::Event,
+                                "light",
+                                "the root held could not be fetched to become full",
+                            )
+                            .await;
+                        }
+                    }
                 }
                 light_node::engine::Output::Reconsider => {
                     let transport = self.transport.lock().await.clone();
@@ -1127,23 +1158,38 @@ impl Node {
     }
 
     /// Starts becoming a full member, where this light member's own leaf says
-    /// it is one: it asks its contact for the state behind its root, through
-    /// the syncer, which rests on it once it is whole and checked. Returns the
-    /// message sent, for a caller that carries it itself.
-    async fn begin_full(&self) -> Option<roster_sync::message::Message> {
-        let member = self.light_member()?;
-        let (evidence, contact) = (member.evidence(), member.contact());
-        let shown = roster::membership::Evidence::from_bytes(&evidence).ok()?;
-        if shown.leaf.settings.mode != roster::leaf::Mode::Full {
-            return None;
+    /// it is one: the root it holds is fetched whole from its contact
+    /// (`Engine::fetch_root_held`), and the state behind it asked once it
+    /// comes ([`Self::ask_state_behind`]). Whether it started.
+    ///
+    /// The member keeps its own root by its hash alone (`light-streaming`
+    /// D5), so the root's bytes are fetched, by its name and in pieces, as a
+    /// computer can hold them.
+    fn begin_full(&self) -> bool {
+        let Some(member) = self.light_member() else { return false };
+        if member.own_leaf().is_none_or(|leaf| leaf.settings.mode != roster::leaf::Mode::Full) {
+            return false;
         }
         self.becoming_full.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Asked of the engine alone: called while its outputs are carried out,
+        // which goes on to carry out what this asks.
+        let now = self.now_ms();
+        self.light()
+            .is_some_and(|light| light.lock().map(|mut engine| engine.fetch_root_held(now)).is_ok())
+    }
+
+    /// The root this light member holds, fetched whole for becoming full: the
+    /// syncer is told to want it of the contact, and given it, which asks for
+    /// the state behind it; the syncer rests on that state once it is whole
+    /// and checked. The root is the one the member believes, its state root
+    /// its current one: nothing else a peer sends makes the syncer ask for a
+    /// state (F-25). The message sent, for a caller that carries it itself.
+    async fn ask_state_behind(&self, root: Vec<u8>) -> Option<roster_sync::message::Message> {
+        let contact = self.light_member()?.contact();
         let mut syncer = self.syncer.lock().await;
-        // The root this member verified, asked of its contact: nothing else a
-        // peer sends makes the syncer ask for a state (F-25).
-        syncer.want_state_behind(contact, shown.root.clone());
-        let root = roster_sync::message::Message::Snapshot(shown.root).encode();
-        let reception = syncer.receive(contact, &root);
+        syncer.want_state_behind(contact, root.clone());
+        let reception =
+            syncer.receive(contact, &roster_sync::message::Message::Snapshot(root).encode());
         drop(syncer);
         let request = reception
             .replies
@@ -1227,8 +1273,9 @@ impl Node {
 
     /// How a light member catches up while a session opens, on a root its
     /// peer's evidence rests on that it knows nothing of: it asks that peer
-    /// for the roots after its own, takes them, and judges the evidence again.
-    /// `None` for a full member.
+    /// for the roots after its own, reads each it is named in pieces
+    /// (`light_node::catching`), and judges the evidence again. `None` for a
+    /// full member.
     ///
     /// Without it, a member that missed roots refused every member holding
     /// them, and had nobody left to ask (testbed, 18.1).
@@ -1240,16 +1287,35 @@ impl Node {
             Arc::new(move |shown: &[u8]| asking.lock().ok()?.behind(shown));
         let upkeep = Arc::clone(&self.upkeep);
         let born = self.born;
-        let take: transport::session::TakeRoots = Arc::new(move |shown: &[u8], roots: &[u8]| {
-            let now = u64::try_from(born.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let taken = light.lock().is_ok_and(|mut light| light.take_roots(shown, roots, now));
-            if taken {
-                // Kept, and what it stands on asked, by the upkeep.
-                upkeep.notify_one();
-            }
-            taken
-        });
-        Some(transport::session::CatchingUp { behind, take })
+        let begin: transport::session::BeginCatching =
+            Arc::new(move |shown: &[u8], roots: &[u8]| {
+                // Bytes that name no roots: nothing is asked, and the peer, not
+                // believed, is refused.
+                #[allow(
+                    clippy::manual_unwrap_or_default,
+                    reason = "spelled out: the node's guard refuses a silent default"
+                )]
+                let names = match crate::lookup::decode_named(roots) {
+                    Some(names) => names,
+                    None => Vec::new(),
+                };
+                let room = light.lock().map_or(0, |light| light.head_room());
+                // Evidence that does not read names nobody to have taken the
+                // roots from.
+                let peer = match roster::membership::Shown::from_bytes(shown) {
+                    Ok(shown) => Some(shown.leaf.record.id),
+                    Err(_) => None,
+                };
+                Box::new(LightCatching {
+                    light: Arc::clone(&light),
+                    catching: light_node::catching::Catching::new(names, room),
+                    peer,
+                    upkeep: Arc::clone(&upkeep),
+                    born,
+                    through: false,
+                })
+            });
+        Some(transport::session::CatchingUp { behind, begin })
     }
 
     /// Reads the roster, as a full member holds it: `None` for a light node,
@@ -1266,63 +1332,99 @@ impl Node {
 
     /// What a full member answers a light member that cannot place its root:
     /// the roots it took after the one named, as many as the room its answer
-    /// has, which is what the asking peer takes.
-    pub fn roots_source(self: &Arc<Self>) -> transport::session::RootsAfter {
-        let node = Arc::downgrade(self);
-        Arc::new(move |since: [u8; 32], room: usize| {
-            let node = node.clone();
-            Box::pin(async move {
-                let Some(node) = node.upgrade() else { return Vec::new() };
-                let roots = node.syncer.lock().await.roster().roots_after(&since);
-                crate::lookup::encode_roots_within(&roots, room)
-            })
-        })
+    /// has, which is what the asking peer takes — by their names in version 5,
+    /// whole in version 4 — and the pieces of each.
+    pub fn roots_source(self: &Arc<Self>) -> transport::session::RootsServed {
+        let after = Arc::downgrade(self);
+        let pieces = Arc::downgrade(self);
+        transport::session::RootsServed {
+            after: Arc::new(move |since: [u8; 32], room: usize, version: u8| {
+                let node = after.clone();
+                Box::pin(async move {
+                    let Some(node) = node.upgrade() else { return Vec::new() };
+                    let syncer = node.syncer.lock().await;
+                    if version >= transport_wire::frame::VERSION {
+                        return crate::lookup::named_after(syncer.roster(), &since, room);
+                    }
+                    let roots = syncer.roster().roots_after(&since);
+                    crate::lookup::encode_roots_within(&roots, room)
+                })
+            }),
+            piece: Arc::new(move |stream: [u8; 32], at: u32, room: usize| {
+                let node = pieces.clone();
+                Box::pin(async move {
+                    let Some(node) = node.upgrade() else { return Vec::new() };
+                    let syncer = node.syncer.lock().await;
+                    crate::lookup::root_piece(syncer.roster(), &stream, at, room)
+                })
+            }),
+        }
     }
 
-    /// Takes roster traffic as a light member does: roots, and nothing else.
-    ///
-    /// An adopted root is kept, and every open session judged again under it,
-    /// so a peer it revokes is cut off now (`light_node::engine`).
-    async fn received_light(&self, peer: DeviceId, body: &[u8]) {
-        let Ok(roster_sync::message::Message::Snapshot(bytes)) =
-            roster_sync::message::Message::decode(body)
-        else {
-            return;
-        };
-        self.tell_light(|engine, now| engine.root_pushed(peer, &bytes, now)).await;
-    }
+    /// Takes roster traffic as a light member does: nothing. Roots come by
+    /// their names on the lookup channel, and are read in pieces
+    /// (`light-streaming`).
+    #[allow(clippy::unused_async, reason = "called as every channel's handler is")]
+    async fn received_light(&self, _peer: DeviceId, _body: &[u8]) {}
 
-    /// Answers a lookup, as a full member: the evidence of the member asked
-    /// for, against the root this node holds, or nothing.
-    pub async fn answer_lookup(&self, query: &crate::lookup::Query) -> Vec<u8> {
+    /// Answers a lookup, as a full member: what was asked for, against the
+    /// root this node holds, or nothing. To a session of `version` 5, in no
+    /// more than `room` bytes, members as `Shown` and roots by their names and
+    /// in pieces; to one of version 4, as that version was.
+    pub async fn answer_lookup(
+        &self,
+        query: &crate::lookup::Query,
+        version: u8,
+        room: usize,
+    ) -> Vec<u8> {
         if self.is_light() {
             return Vec::new();
         }
+        let compact = version >= transport_wire::frame::VERSION;
         if let crate::lookup::Query::Footing(asker, held) = query {
             let recent = self.seen_lately().await;
             let syncer = self.syncer.lock().await;
-            return crate::lookup::footing_of(syncer.roster(), asker, held.as_ref(), &|device| {
-                recent(device)
-            });
-        }
-        let syncer = self.syncer.lock().await;
-        if let crate::lookup::Query::Policy { root, group, from } = query {
-            return crate::lookup::policy_piece(syncer.roster(), root, group, *from);
-        }
-        if let crate::lookup::Query::RootsAfter(since) = query {
-            // Within what every peer takes: a microcontroller asks this too.
-            return crate::lookup::encode_roots_within(
-                &syncer.roster().roots_after(since),
-                crate::lookup::MAX_ROOTS_ANSWER,
+            return crate::lookup::footing_for(
+                syncer.roster(),
+                asker,
+                held.as_ref(),
+                &|device| recent(device),
+                compact,
+                room,
             );
         }
+        let syncer = self.syncer.lock().await;
+        match query {
+            crate::lookup::Query::Policy { root, group, from } => {
+                return crate::lookup::policy_piece(syncer.roster(), root, group, *from);
+            }
+            crate::lookup::Query::RootsAfter(since) if compact => {
+                return crate::lookup::named_after(syncer.roster(), since, room);
+            }
+            crate::lookup::Query::RootsAfter(since) => {
+                // Within what every peer of that version takes.
+                return crate::lookup::encode_roots_within(
+                    &syncer.roster().roots_after(since),
+                    crate::lookup::MAX_ROOTS_ANSWER,
+                );
+            }
+            crate::lookup::Query::Root { stream, at } => {
+                return crate::lookup::root_piece(syncer.roster(), stream, *at, room);
+            }
+            _ => {}
+        }
         let Ok(state) = syncer.roster().state() else { return Vec::new() };
-        crate::lookup::resolve(&state, query)
-            .map_or_else(Vec::new, |device| crate::snapshots::evidence_of(syncer.roster(), &device))
+        crate::lookup::resolve(&state, query).map_or_else(Vec::new, |device| {
+            if compact {
+                crate::snapshots::shown_of(syncer.roster(), &device)
+            } else {
+                crate::snapshots::evidence_of(syncer.roster(), &device)
+            }
+        })
     }
 
     /// Lookup traffic from a peer: a question to answer, or, for a light
-    /// member, an answer its engine awaits.
+    /// member, an answer its engine awaits or a root pushed.
     async fn received_lookup(&self, peer: DeviceId, body: &[u8]) {
         if self.is_light() {
             self.tell_light(|engine, now| engine.lookup(peer, body, now)).await;
@@ -1331,7 +1433,22 @@ impl Node {
         if let Some(crate::lookup::Message::Request { id, query }) =
             crate::lookup::Message::decode(body)
         {
-            let evidence = self.answer_lookup(&query).await;
+            let session = self.sessions.lock().await.get(&peer).map(Arc::clone);
+            // Every answer within one message the peer takes, not its frame:
+            // a board reads it where it lands. Put back together from parts,
+            // an answer of 8 KB has a board hold the parts joined and the
+            // answer read out of them at once: a piece of a root so ran one
+            // out of memory on a root of a thousand changes, and names of the
+            // roots after its own left its heap broken up (`light-streaming`
+            // D6, C3 runs of 2026-12-05). Pieces and names are asked again
+            // from where an answer stopped; a footing is cut to what fits.
+            let (version, room) = session.map_or((transport_wire::frame::VERSION, 0), |session| {
+                (session.version(), session.peer_message_payload())
+            });
+            // Within the payload the peer takes, beside the channel's byte and
+            // the answer's kind and id.
+            let room = room.saturating_sub(1 + 5);
+            let evidence = self.answer_lookup(&query, version, room).await;
             let answer = crate::lookup::Message::Answer { id, evidence };
             self.send_to(peer, Channel::Lookup, &answer.encode()).await;
         }
@@ -1880,6 +1997,27 @@ impl Node {
         if let Err(cause) =
             crate::state::write_snapshot(&paths, bytes, crate::state::wall_seconds())
         {
+            self.record(Severity::Problem, "state", cause).await;
+        }
+        self.keep_siblings().await;
+    }
+
+    /// Writes the siblings of the root held beside it, where they changed
+    /// since last written: a restart before the root that joins them would
+    /// otherwise forget them, and a member that set one aside would wait for a
+    /// join that never comes.
+    pub(crate) async fn keep_siblings(&self) {
+        let Some(paths) = self.paths() else { return };
+        let (roots, signed): (Vec<[u8; 32]>, Vec<Vec<u8>>) =
+            self.syncer.lock().await.roster().siblings_signed().into_iter().unzip();
+        {
+            let Ok(mut kept) = self.siblings_kept.lock() else { return };
+            if *kept == roots {
+                return;
+            }
+            *kept = roots;
+        }
+        if let Err(cause) = crate::state::write_siblings(&paths, &signed) {
             self.record(Severity::Problem, "state", cause).await;
         }
     }
@@ -2498,10 +2636,31 @@ impl Node {
         if self.is_light() {
             return;
         }
-        let shaped = self.syncer.lock().await.for_peer(&peer, message);
-        if let Some(message) = shaped {
-            self.send_to(peer, Channel::Roster, &message.encode()).await;
+        let (shaped, light) = {
+            let syncer = self.syncer.lock().await;
+            (syncer.for_peer(&peer, message), syncer.is_light(&peer))
+        };
+        let Some(message) = shaped else { return };
+        // A light member on a session of version 5 is told of a root by its
+        // name, and reads it in pieces if it does not hold it; nothing else on
+        // the roster channel is for it (`light-streaming`).
+        let version = self.sessions.lock().await.get(&peer).map(|session| session.version());
+        if light && version.is_some_and(|version| version >= transport_wire::frame::VERSION) {
+            if let roster_sync::message::Message::Snapshot(bytes) = &message
+                && let Some(named) = crate::lookup::named_of(bytes)
+            {
+                // With its own proof against it, so that its proof follows
+                // the latest root (`light-streaming` D8).
+                let shown = {
+                    let syncer = self.syncer.lock().await;
+                    crate::lookup::pushed_shown(syncer.roster(), &peer, &named)
+                };
+                let pushed = crate::lookup::Message::Root { named, shown };
+                self.send_to(peer, Channel::Lookup, &pushed.encode()).await;
+            }
+            return;
         }
+        self.send_to(peer, Channel::Roster, &message.encode()).await;
     }
 
     /// Records that a device spoke on an authenticated session, now.
@@ -3410,6 +3569,9 @@ impl Node {
         // otherwise.
         if let Some(snapshot) = &reception.snapshot {
             self.keep_snapshot(snapshot).await;
+        } else {
+            // A sibling taken, lighter than the root held, changes only these.
+            self.keep_siblings().await;
         }
 
         // Neither is an attestation an operation. This is the one that decides
@@ -4075,6 +4237,64 @@ fn valid_operations(dag: &roster::dag::Dag) -> Vec<&roster::sign::VerifiedOperat
                 .collect()
         },
     )
+}
+
+/// A desktop light member reading the roots a peer named as a session opens,
+/// one at a time and in pieces, as the transport asks (`light_node::catching`).
+/// Once through, the member is kept and what it stands on asked by the
+/// upkeep, as after any roots taken.
+struct LightCatching {
+    light: Arc<std::sync::Mutex<light_node::engine::Engine>>,
+    catching: light_node::catching::Catching,
+    /// The peer the roots came from, as its evidence names it.
+    peer: Option<DeviceId>,
+    upkeep: Arc<tokio::sync::Notify>,
+    born: tokio::time::Instant,
+    /// Whether the end was told to the engine.
+    through: bool,
+}
+
+impl LightCatching {
+    /// What the transport asks next; once through, the engine told.
+    fn step(&mut self, next: light_node::catching::Next) -> transport::session::CatchStep {
+        match next {
+            light_node::catching::Next::Ask { stream, at } => {
+                transport::session::CatchStep::Ask { stream, at }
+            }
+            light_node::catching::Next::Done => {
+                if !std::mem::replace(&mut self.through, true) {
+                    let now = u64::try_from(self.born.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let taken = self.catching.taken();
+                    if let (Some(peer), Ok(mut light)) = (self.peer, self.light.lock()) {
+                        light.caught_up(peer, taken, now);
+                    }
+                    if taken {
+                        // Kept, and what it stands on asked, by the upkeep.
+                        self.upkeep.notify_one();
+                    }
+                }
+                transport::session::CatchStep::Done
+            }
+        }
+    }
+}
+
+impl transport::session::RootCatching for LightCatching {
+    fn next(&mut self) -> transport::session::CatchStep {
+        let next = match self.light.lock() {
+            Ok(light) => self.catching.next(light.member()),
+            Err(_) => light_node::catching::Next::Done,
+        };
+        self.step(next)
+    }
+
+    fn piece(&mut self, bytes: &[u8]) -> transport::session::CatchStep {
+        let next = match self.light.lock() {
+            Ok(mut light) => self.catching.piece(light.member_mut(), bytes),
+            Err(_) => light_node::catching::Next::Done,
+        };
+        self.step(next)
+    }
 }
 
 #[cfg(test)]
@@ -4853,6 +5073,167 @@ mod light {
     use super::Node;
     use crate::state::Paths;
 
+    /// A session with a full member, as a light node holds it: what the node
+    /// sends on it is kept, for the test to answer.
+    struct Captured {
+        peer: roster::id::DeviceId,
+        sent: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        /// The version of the session protocol it was opened in.
+        version: u8,
+        /// What the peer declared it takes, where the test says.
+        limits: Option<transport_wire::frame::Limits>,
+    }
+
+    #[async_trait::async_trait]
+    impl transport::session::Session for Captured {
+        fn peer(&self) -> roster::id::DeviceId {
+            self.peer
+        }
+
+        fn version(&self) -> u8 {
+            self.version
+        }
+
+        fn peer_payload(&self) -> usize {
+            self.limits.map_or(transport::limits::MAX_PAYLOAD, |limits| {
+                limits.frame_len().saturating_sub(transport_wire::frame::PAYLOAD_HEADER)
+            })
+        }
+
+        fn peer_message_payload(&self) -> usize {
+            self.limits.map_or_else(
+                || self.peer_payload(),
+                |limits| {
+                    limits
+                        .message_len()
+                        .min(limits.frame_len())
+                        .saturating_sub(transport_wire::frame::PAYLOAD_HEADER)
+                },
+            )
+        }
+
+        async fn send(&self, payload: &[u8]) -> transport::error::Result<()> {
+            self.sent.lock().unwrap().push(payload.to_vec());
+            Ok(())
+        }
+
+        async fn recv(&self) -> transport::error::Result<Vec<u8>> {
+            std::future::pending().await
+        }
+
+        async fn send_packet(&self, _packet: &[u8]) -> transport::error::Result<()> {
+            Ok(())
+        }
+
+        async fn recv_packet(&self) -> transport::error::Result<Vec<u8>> {
+            std::future::pending().await
+        }
+
+        async fn close(&self) -> transport::error::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Opens a session of `node`'s with the full member `full`: what it sends
+    /// on it, to answer.
+    async fn with_full(
+        node: &Node,
+        full: roster::id::DeviceId,
+    ) -> Arc<std::sync::Mutex<Vec<Vec<u8>>>> {
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let session = Captured {
+            peer: full,
+            sent: Arc::clone(&sent),
+            version: transport_wire::frame::VERSION,
+            limits: None,
+        };
+        let _opened = node.opened(Box::new(session), super::Opening::Dialled).await;
+        sent
+    }
+
+    /// What the light node asked, and what else it sent on the roster channel.
+    #[derive(Default)]
+    struct Answered {
+        asked: Vec<crate::lookup::Query>,
+        roster: Vec<Vec<u8>>,
+    }
+
+    /// Answers what `node` asked through `sent`, as the full member `full`
+    /// holding `roster` answers a session of version 5, until it asks nothing.
+    async fn answer_light(
+        node: &Node,
+        sent: &std::sync::Mutex<Vec<Vec<u8>>>,
+        roster: &Roster,
+        full: roster::id::DeviceId,
+    ) -> Answered {
+        use crate::lookup::{Message, Query};
+        let room = 4_000;
+        let mut answered = Answered::default();
+        loop {
+            let batch = std::mem::take(&mut *sent.lock().unwrap());
+            if batch.is_empty() {
+                return answered;
+            }
+            for payload in batch {
+                match crate::channel::unframe(&payload) {
+                    Some((crate::channel::Channel::Roster, body)) => {
+                        answered.roster.push(body.to_vec());
+                    }
+                    Some((crate::channel::Channel::Lookup, body)) => {
+                        let Some(Message::Request { id, query }) = Message::decode(body) else {
+                            continue;
+                        };
+                        let evidence = match &query {
+                            Query::Footing(asker, held) => crate::lookup::footing_for(
+                                roster,
+                                asker,
+                                held.as_ref(),
+                                &|_| true,
+                                true,
+                                room,
+                            ),
+                            Query::RootsAfter(since) => {
+                                crate::lookup::named_after(roster, since, room)
+                            }
+                            Query::Root { stream, at } => {
+                                crate::lookup::root_piece(roster, stream, *at, room)
+                            }
+                            Query::Policy { root, group, from } => {
+                                crate::lookup::policy_piece(roster, root, group, *from)
+                            }
+                            other => roster
+                                .state()
+                                .ok()
+                                .and_then(|state| crate::lookup::resolve(&state, other))
+                                .map_or_else(Vec::new, |device| {
+                                    crate::snapshots::shown_of(roster, &device)
+                                }),
+                        };
+                        answered.asked.push(query);
+                        let answer = Message::Answer { id, evidence }.encode();
+                        node.received_lookup(full, &answer).await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Pushes `root`, which `roster` holds, to `node` by its name, as the full
+    /// member `full` pushes it, and answers what the node asks to read it.
+    async fn push_root(
+        node: &Node,
+        roster: &Roster,
+        full: roster::id::DeviceId,
+        root: &[u8],
+    ) -> Answered {
+        let sent = with_full(node, full).await;
+        let named = crate::lookup::named_of(root).unwrap();
+        let pushed = crate::lookup::Message::Root { named, shown: Vec::new() };
+        node.received_lookup(full, &pushed.encode()).await;
+        answer_light(node, &sent, roster, full).await
+    }
+
     /// A founder's roster of the founder and `member`, with a root over it.
     fn founded(founder: &NodeIdentity, member: &NodeIdentity) -> (Roster, NetworkId) {
         let params = NetworkParams::new(
@@ -5005,12 +5386,8 @@ mod light {
         let next = shown(&roster);
         assert!(!judge(&next), "on the next root, not taken on a peer's word");
         assert_eq!((catching.behind)(&next.to_bytes()), Some(held), "it asks after its own");
-        let answer = crate::lookup::encode_roots_within(
-            &roster.roots_after(&held),
-            transport_convesso::frame::MAX_ROOTS,
-        );
-        assert!((catching.take)(&next.to_bytes(), &answer), "the chain is taken");
-        assert!(judge(&next), "and the peer believed");
+        read_in_pieces(&catching, &next.to_bytes(), &roster, &held);
+        assert!(judge(&next), "the chain read, and the peer believed");
         assert_eq!(node.light().unwrap().lock().unwrap().member().current(), Some(next.against));
     }
 
@@ -5061,18 +5438,36 @@ mod light {
         assert_eq!((catching.behind)(&shown), Some(held), "it asks after the root it holds");
 
         // What a full member answers, as `Node::roots_source` builds it.
-        let answer = crate::lookup::encode_roots_within(
-            &roster.roots_after(&held),
-            transport_convesso::frame::MAX_ROOTS,
-        );
-        assert!((catching.take)(&shown, &answer), "the chain is taken");
-        assert!(judge(&far), "and the peer believed");
+        read_in_pieces(&catching, &shown, &roster, &held);
+        assert!(judge(&far), "the chain read, and the peer believed");
         assert_eq!((catching.behind)(&shown), None, "nothing more to ask");
         assert_eq!(node.light().unwrap().lock().unwrap().member().current(), Some(far.against));
-        assert!(
-            !(catching.take)(&shown, b"not roots"),
-            "nothing is taken from bytes that are not roots"
+        assert_eq!(
+            (catching.begin)(&shown, b"not roots").next(),
+            transport::session::CatchStep::Done,
+            "nothing is asked from bytes that name no roots"
         );
+    }
+
+    /// Reads the roots `roster` names after `held` through `catching`, as the
+    /// transport drives it, each piece answered as a full member answers a
+    /// board taking frames of 4 KB.
+    fn read_in_pieces(
+        catching: &transport::session::CatchingUp,
+        shown: &[u8],
+        roster: &Roster,
+        held: &[u8; 32],
+    ) {
+        let room = 4 * 1_024 - transport_wire::frame::PIECE_HEADER;
+        let names = crate::lookup::named_after(roster, held, room);
+        let mut reading = (catching.begin)(shown, &names);
+        let mut step = reading.next();
+        let mut asked: u32 = 0;
+        while let transport::session::CatchStep::Ask { stream, at } = step {
+            asked = asked.saturating_add(1);
+            step = reading.piece(&crate::lookup::root_piece(roster, &stream, at, room));
+        }
+        assert!(asked > 0, "each root asked for in pieces");
     }
 
     /// What a light member keeps, changed behind the running daemon, is not
@@ -5126,8 +5521,8 @@ mod light {
         .unwrap();
         assert!(later.offer_bytes(&sign_operation(&core, founder.signer()).unwrap()).is_accepted());
         let second = crate::snapshots::sign_over_heads(&later, &founder).unwrap();
-        let message = roster_sync::message::Message::Snapshot(second).encode();
-        node.received_roster(founder.device_id(), &message).await;
+        assert!(later.offer_snapshot(&second).is_accepted());
+        let _answered = push_root(&node, &later, founder.device_id(), &second).await;
         let written = crate::checkpoint::file_hash(&paths.light()).unwrap();
         assert_ne!(written, planted, "the daemon wrote over it");
         let values = crate::checkpoint::Values::of(&node, &paths, "casa").await.unwrap();
@@ -5173,10 +5568,14 @@ mod light {
         .unwrap();
         assert!(later.offer_bytes(&sign_operation(&core, founder.signer()).unwrap()).is_accepted());
         let second = crate::snapshots::sign_over_heads(&later, &founder).unwrap();
+        assert!(later.offer_snapshot(&second).is_accepted());
         let before = std::fs::read(paths.light()).unwrap();
         let taken = roster::snapshot::RawSnapshot::decode(&second).unwrap().body().root;
-        let message = roster_sync::message::Message::Snapshot(second).encode();
-        node.received_roster(founder.device_id(), &message).await;
+        let answered = push_root(&node, &later, founder.device_id(), &second).await;
+        assert!(
+            answered.asked.iter().any(|query| matches!(query, crate::lookup::Query::Root { .. })),
+            "read in pieces"
+        );
 
         assert_ne!(std::fs::read(paths.light()).unwrap(), before, "the new root is kept");
         assert!(!paths.roster().exists(), "and there is no roster file");
@@ -5186,6 +5585,171 @@ mod light {
             Some(taken),
             "restarted, it holds the root it took"
         );
+    }
+
+    /// **A light member of version 5 is told of a root by its name**, on the
+    /// lookup channel, and nothing whole; one of version 4 is sent it whole,
+    /// as before (`light-streaming` 4.3).
+    #[tokio::test]
+    async fn a_root_reaches_a_light_member_by_its_name_and_one_of_version_4_whole() {
+        let founder = Arc::new(NodeIdentity::generate().unwrap());
+        let sensor = NodeIdentity::generate().unwrap();
+        let (mut roster, _) = founded(&founder, &sensor);
+        set_mode(&mut roster, &founder, sensor.device_id(), roster::leaf::Mode::Light, 5);
+        let root = roster.snapshot().unwrap().to_bytes();
+        let state = roster.state().unwrap();
+        let prefix = tunnel::Prefix::from_parameter(&state.params.ula).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let full = Node::new(
+            Arc::clone(&founder),
+            roster_sync::Syncer::new(roster),
+            Arc::new(crate::gateway::Gateway::new(tunnel::Tunnel::new(
+                prefix,
+                founder.device_id(),
+            ))),
+            crate::router::Router::new(prefix),
+            crate::state::Log::at(scratch.path().join("roster.log")),
+            crate::schedule::Schedule::provisional(),
+        );
+
+        for version in [transport_wire::frame::VERSION, transport_wire::frame::PREVIOUS_VERSION] {
+            let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let session = Captured {
+                peer: sensor.device_id(),
+                sent: Arc::clone(&sent),
+                version,
+                limits: None,
+            };
+            let _opened = full.opened(Box::new(session), super::Opening::Accepted).await;
+            let _greeting = std::mem::take(&mut *sent.lock().unwrap());
+            full.send_roster(
+                sensor.device_id(),
+                roster_sync::message::Message::Snapshot(root.clone()),
+            )
+            .await;
+            let payloads = std::mem::take(&mut *sent.lock().unwrap());
+            let unframed: Vec<_> =
+                payloads.iter().filter_map(|payload| crate::channel::unframe(payload)).collect();
+            if version == transport_wire::frame::VERSION {
+                let named = crate::lookup::named_of(&root).unwrap();
+                let [(crate::channel::Channel::Lookup, pushed)] = unframed.as_slice() else {
+                    panic!("one message, on the lookup channel: {unframed:?}")
+                };
+                let Some(crate::lookup::Message::Root { named: told, shown }) =
+                    crate::lookup::Message::decode(pushed)
+                else {
+                    panic!("a root by its name")
+                };
+                assert_eq!(told, named, "its name, not the root");
+                // With the light member's own proof against it (D8).
+                let shown = roster::membership::Shown::from_bytes(&shown).unwrap();
+                assert_eq!(shown.against, named.root);
+                assert_eq!(shown.leaf.record.id, sensor.device_id());
+            } else {
+                let whole = roster_sync::message::Message::Snapshot(root.clone()).encode();
+                assert_eq!(unframed, vec![(crate::channel::Channel::Roster, whole.as_slice())]);
+            }
+        }
+    }
+
+    /// **A piece of a root is answered within one message the board takes**,
+    /// not its frame: the board reads it where it lands. Put back together
+    /// from parts, a piece of 8 KB had a C3 hold the parts joined and the
+    /// payload read out of them at once, and it ran out of memory on a root of
+    /// a thousand changes (`light-streaming` D6, 2026-12-05).
+    #[tokio::test]
+    async fn a_piece_of_a_root_is_answered_within_one_message_of_the_board() {
+        let founder = Arc::new(NodeIdentity::generate().unwrap());
+        let sensor = NodeIdentity::generate().unwrap();
+        let (mut roster, _) = founded(&founder, &sensor);
+        // A hundred devices admitted, then revoked: a root of a hundred
+        // changes, its stream far larger than a message.
+        let network = roster.state().unwrap().network;
+        let act = |roster: &mut Roster, seq: u64, body: OperationBody| {
+            let core = OperationCore::new(
+                seq,
+                founder.signing_key().algorithm(),
+                body,
+                roster.heads(),
+                founder.signing_key().key_id(),
+                network,
+            )
+            .unwrap();
+            let bytes = sign_operation(&core, founder.signer()).unwrap();
+            assert!(roster.offer_bytes(&bytes).is_accepted());
+        };
+        let others: Vec<NodeIdentity> =
+            (0..100).map(|_| NodeIdentity::generate().unwrap()).collect();
+        for (seq, other) in (2_u64..).zip(&others) {
+            let spec = other.device_spec(format!("d{seq}"), Role::Member, vec![]).unwrap();
+            act(&mut roster, seq, OperationBody::AddDevice(spec));
+        }
+        let admitted = crate::snapshots::sign_over_heads(&roster, &founder).unwrap();
+        assert!(roster.offer_snapshot(&admitted).is_accepted());
+        for (seq, other) in (200_u64..).zip(&others) {
+            let revoke =
+                OperationBody::RevokeDevice { device: other.device_id(), reason: "gone".into() };
+            act(&mut roster, seq, revoke);
+        }
+        let root = crate::snapshots::sign_over_heads(&roster, &founder).unwrap();
+        assert!(roster.offer_snapshot(&root).is_accepted());
+        let board = transport_wire::frame::Limits::LEAST;
+        assert!(root.len() > board.message_len().saturating_mul(2), "{} bytes", root.len());
+        let named = crate::lookup::named_of(&root).unwrap();
+        // The stream as one answer with no bound gives it, to compare with.
+        let whole = crate::lookup::root_piece(&roster, &named.stream, 0, usize::MAX);
+        let state = roster.state().unwrap();
+        let prefix = tunnel::Prefix::from_parameter(&state.params.ula).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let full = Node::new(
+            Arc::clone(&founder),
+            roster_sync::Syncer::new(roster),
+            Arc::new(crate::gateway::Gateway::new(tunnel::Tunnel::new(
+                prefix,
+                founder.device_id(),
+            ))),
+            crate::router::Router::new(prefix),
+            crate::state::Log::at(scratch.path().join("roster.log")),
+            crate::schedule::Schedule::provisional(),
+        );
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let session = Captured {
+            peer: sensor.device_id(),
+            sent: Arc::clone(&sent),
+            version: transport_wire::frame::VERSION,
+            limits: Some(board),
+        };
+        let _opened = full.opened(Box::new(session), super::Opening::Accepted).await;
+        let _greeting = std::mem::take(&mut *sent.lock().unwrap());
+
+        let mut at = 0_u32;
+        let mut read = Vec::new();
+        loop {
+            let query = crate::lookup::Query::Root { stream: named.stream, at };
+            let ask = crate::lookup::Message::Request { id: at, query }.encode();
+            full.received_lookup(sensor.device_id(), &ask).await;
+            let payloads = std::mem::take(&mut *sent.lock().unwrap());
+            let [payload] = payloads.as_slice() else { panic!("one answer: {payloads:?}") };
+            let frame = transport_wire::frame::PAYLOAD_HEADER.saturating_add(payload.len());
+            assert!(frame <= board.message_len(), "a frame of {frame} bytes, in parts");
+            let Some((crate::channel::Channel::Lookup, body)) = crate::channel::unframe(payload)
+            else {
+                panic!("on the lookup channel")
+            };
+            let Some(crate::lookup::Message::Answer { evidence, .. }) =
+                crate::lookup::Message::decode(body)
+            else {
+                panic!("an answer")
+            };
+            if evidence.is_empty() {
+                break;
+            }
+            read.extend_from_slice(&evidence);
+            at = u32::try_from(read.len()).unwrap();
+        }
+        // Read whole, in pieces of a message each.
+        assert!(read.len() > board.message_len().saturating_mul(2), "{} bytes read", read.len());
+        assert_eq!(read, whole, "the stream, piece by piece");
     }
 
     #[tokio::test]
@@ -5215,13 +5779,19 @@ mod light {
         );
 
         let query = crate::lookup::Query::Name("sensor".to_owned());
-        let evidence = full.answer_lookup(&query).await;
-        assert_eq!(
-            crate::lookup::take_answer(&mut member, &query, &evidence),
-            Ok(sensor.device_id())
-        );
+        let version = transport_wire::frame::VERSION;
+        let shown = full.answer_lookup(&query, version, 4_000).await;
+        assert!(roster::membership::Evidence::from_bytes(&shown).is_err(), "no root carried");
+        assert_eq!(crate::lookup::take_answer(&mut member, &query, &shown), Ok(sensor.device_id()));
         let nobody = crate::lookup::Query::Name("nobody".to_owned());
-        assert!(full.answer_lookup(&nobody).await.is_empty(), "nothing known is said as nothing");
+        assert!(
+            full.answer_lookup(&nobody, version, 4_000).await.is_empty(),
+            "nothing known is said as nothing"
+        );
+        // To a session of version 4, as that version was: the root carried.
+        let previous = transport_wire::frame::PREVIOUS_VERSION;
+        let evidence = full.answer_lookup(&query, previous, usize::MAX).await;
+        assert!(roster::membership::Evidence::from_bytes(&evidence).is_ok(), "the root carried");
     }
 
     /// A light member's upkeep owes nothing on a clock: a month with no root
@@ -5264,15 +5834,13 @@ mod light {
             later.offer_bytes(&sign_operation(&rename, founder.signer()).unwrap()).is_accepted()
         );
         let named = crate::snapshots::sign_over_heads(&later, &founder).unwrap();
-        node.received_roster(
-            founder.device_id(),
-            &roster_sync::message::Message::Snapshot(named).encode(),
-        )
-        .await;
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-        }
-        assert!(node.asked() > 0, "named in a delta, it asks for a renewed proof");
+        assert!(later.offer_snapshot(&named).is_accepted());
+        let answered = push_root(&node, &later, founder.device_id(), &named).await;
+        assert!(
+            answered.asked.iter().any(|query| matches!(query, crate::lookup::Query::Ipv6(_))),
+            "named in a delta, it asks for a renewed proof: {}",
+            answered.asked.len()
+        );
         upkeep.abort();
     }
 
@@ -5454,7 +6022,20 @@ mod light {
             held.member_mut().offer_root(&latest).unwrap();
             held.member_mut().renew(roster.evidence_for(&sensor.device_id()).unwrap()).unwrap();
         }
-        let request = node.begin_full().await.expect("it asks for the state");
+        // Its root fetched whole from its contact, by name and in pieces; the
+        // state behind it then asked.
+        let sent = with_full(&node, founder.device_id()).await;
+        assert!(node.begin_full(), "its leaf says it is full");
+        node.drive_light().await;
+        let answered = answer_light(&node, &sent, &roster, founder.device_id()).await;
+        let request = answered
+            .roster
+            .iter()
+            .find_map(|body| match roster_sync::message::Message::decode(body) {
+                Ok(request @ roster_sync::message::Message::StateRequest(_)) => Some(request),
+                _ => None,
+            })
+            .expect("it asks for the state");
 
         // The full member answers; the light member rests on what it is given.
         let mut full = roster_sync::Syncer::new(roster);

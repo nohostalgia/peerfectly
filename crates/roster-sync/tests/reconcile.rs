@@ -204,6 +204,22 @@ fn an_older_snapshot_is_lighter_and_kept_out() {
         before,
         "the held snapshot is unchanged"
     );
+    assert!(outcome.snapshot.is_none(), "and nothing to keep in its place");
+}
+
+/// The root held, sent again, is not handed back to be kept: a store keeps
+/// the root its roster holds, never one merely received.
+#[test]
+fn the_root_held_sent_again_is_not_kept_again() {
+    let mut fixture = Fixture::found();
+    fixture.extend(12);
+    let mut node = fixture.syncer_with_snapshot(4);
+    let held = node.roster().snapshot().unwrap().to_bytes();
+
+    let (peer, _) = ids();
+    let outcome = node.receive(peer, &Message::Snapshot(held).encode());
+    assert!(outcome.is_clean());
+    assert!(outcome.snapshot.is_none() && outcome.forward.is_none());
 }
 
 #[test]
@@ -792,4 +808,20 @@ fn a_refused_attestation_is_not_relayed() {
         node.receive(peer, &Message::Attestation(fixture.attestation_by(&member, 1)).encode());
     assert!(!outcome.is_clean(), "a member's attestation is refused");
     assert!(outcome.forward.is_none(), "and not relayed");
+}
+
+/// One older than the one held is what a peer behind still carries — a device
+/// just joined holds the one its join gave it — and is neither relayed nor
+/// told as a refusal: it read as a fault on every admin a newcomer met.
+#[test]
+fn an_older_attestation_is_passed_over_quietly() {
+    let mut fixture = Fixture::found();
+    fixture.extend(2);
+    let mut node = fixture.syncer();
+    let (peer, _) = ids();
+
+    let _newer = node.receive(peer, &Message::Attestation(fixture.attestation(2)).encode());
+    let older = node.receive(peer, &Message::Attestation(fixture.attestation(1)).encode());
+    assert!(older.is_clean(), "not a refusal: {:?}", older.refusals);
+    assert!(older.forward.is_none(), "and not relayed");
 }

@@ -103,7 +103,10 @@ struct Light {
     /// Whether its sessions with them are open: from when it comes online
     /// until it goes off.
     in_session: bool,
+    /// Its proof replaced, whether pushed with a root or asked for.
     renewed: u64,
+    /// Renewals it asked a full member for.
+    asked: u64,
     sent: u64,
     received: u64,
 }
@@ -118,8 +121,10 @@ pub(crate) struct Phase {
     pub(crate) full_bytes: (u64, u64),
     /// The same for each light member.
     pub(crate) light_bytes: (u64, u64),
-    /// Proofs renewed in the phase.
+    /// Proofs renewed in the phase, pushed with a root or asked for.
     pub(crate) renewals: u64,
+    /// Renewals asked of a full member in the phase.
+    pub(crate) asked: u64,
     /// Whether what the phase waited for happened at all.
     pub(crate) reached: bool,
 }
@@ -128,7 +133,7 @@ impl core::fmt::Display for Phase {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
-            "{} hops{}; per full member {} B on average, {} B at most; per light member {} B on average, {} B at most; {} renewals",
+            "{} hops{}; per full member {} B on average, {} B at most; per light member {} B on average, {} B at most; {} proofs renewed, {} asked",
             self.ticks,
             if self.reached { "" } else { ", never reached" },
             self.full_bytes.0,
@@ -136,12 +141,19 @@ impl core::fmt::Display for Phase {
             self.light_bytes.0,
             self.light_bytes.1,
             self.renewals,
+            self.asked,
         )
     }
 }
 
-/// What a full member answers a lookup question, as `Node::answer_lookup`:
-/// the footing, the roots after one, or a member's evidence.
+/// The room an answer to a light member has: what one taking the least frame
+/// every end takes is given (`transport_wire::frame::Limits::LEAST`).
+const ANSWER_ROOM: usize =
+    crate::lookup::answer_room(transport_wire::frame::Limits::LEAST.frame as usize);
+
+/// What a full member answers a lookup question, as `Node::answer_lookup` does
+/// on a session of version 5: the footing, the roots after one by their names,
+/// a piece of a root, or a member as `Shown`.
 fn full_answers(full: &Full, question: &[u8]) -> Option<Vec<u8>> {
     let Some(crate::lookup::Message::Request { id, query }) =
         crate::lookup::Message::decode(question)
@@ -151,12 +163,14 @@ fn full_answers(full: &Full, question: &[u8]) -> Option<Vec<u8>> {
     let roster = full.syncer.roster();
     let evidence = match &query {
         crate::lookup::Query::Footing(asker, held) => {
-            crate::lookup::footing_of(roster, asker, held.as_ref(), &|_| true)
+            crate::lookup::footing_for(roster, asker, held.as_ref(), &|_| true, true, ANSWER_ROOM)
         }
-        crate::lookup::Query::RootsAfter(since) => crate::lookup::encode_roots_within(
-            &roster.roots_after(since),
-            crate::lookup::MAX_ROOTS_ANSWER,
-        ),
+        crate::lookup::Query::RootsAfter(since) => {
+            crate::lookup::named_after(roster, since, ANSWER_ROOM)
+        }
+        crate::lookup::Query::Root { stream, at } => {
+            crate::lookup::root_piece(roster, stream, *at, ANSWER_ROOM)
+        }
         crate::lookup::Query::Policy { root, group, from } => {
             crate::lookup::policy_piece(roster, root, group, *from)
         }
@@ -164,7 +178,7 @@ fn full_answers(full: &Full, question: &[u8]) -> Option<Vec<u8>> {
             .state()
             .ok()
             .and_then(|state| crate::lookup::resolve(&state, other))
-            .map_or_else(Vec::new, |device| crate::snapshots::evidence_of(roster, &device)),
+            .map_or_else(Vec::new, |device| crate::snapshots::shown_of(roster, &device)),
     };
     Some(crate::lookup::Message::Answer { id, evidence }.encode())
 }
@@ -425,6 +439,7 @@ impl Simulation {
                 kept,
                 in_session: false,
                 renewed: 0,
+                asked: 0,
                 sent: 0,
                 received: 0,
             });
@@ -598,6 +613,34 @@ impl Simulation {
         self.phase_since(&before, ticks)
     }
 
+    /// `pairs` light members online, each shown the proof of another it never
+    /// met, as a session between two boards opens: how many it believes, and
+    /// how many it would ask to renew first (`light-streaming` D8).
+    pub(crate) fn strangers_meet(&self, pairs: usize) -> (usize, usize) {
+        let online: Vec<&Light> = self.lights.iter().filter(|light| light.online).collect();
+        let count = online.len();
+        let (mut believed, mut renew) = (0_usize, 0_usize);
+        for n in 0..pairs.min(count) {
+            let one = n.saturating_mul(7_919).checked_rem(count).unwrap_or(0);
+            let other =
+                one.saturating_add(count / 2).saturating_add(n).checked_rem(count).unwrap_or(0);
+            let (Some(one), Some(other)) = (online.get(one), online.get(other)) else { continue };
+            if one.engine.member().device() == other.engine.member().device() {
+                continue;
+            }
+            let Ok(shown) = roster::membership::Shown::from_bytes(&other.engine.member().shown())
+            else {
+                continue;
+            };
+            if one.engine.judge(&shown) {
+                believed = believed.saturating_add(1);
+            } else {
+                renew = renew.saturating_add(1);
+            }
+        }
+        (believed, renew)
+    }
+
     /// Whether every light member online holds the founder's root.
     fn lights_hold_the_root(&self) -> bool {
         let root = self.founder_roster().snapshot().map(|held| held.body().root);
@@ -661,13 +704,20 @@ impl Simulation {
             At::Light(light) => self.lights.get(light).map(|light| light.engine.member().device()),
         };
         let Some(peer) = peer else { return };
-        if let Some(shaped) = full.syncer.for_peer(&peer, message.clone()) {
-            self.queue.push(Envelope {
-                from: At::Full(from),
-                to,
-                carried: Carried::Roster(shaped.encode()),
-            });
-        }
+        let Some(shaped) = full.syncer.for_peer(&peer, message.clone()) else { return };
+        let carried = match (to, &shaped) {
+            // To a light member, as `Node::send_roster` sends it on a session
+            // of version 5: a root by its name, with the member's own proof
+            // against it (`light-streaming` D8); nothing else.
+            (At::Light(_), Message::Snapshot(root)) => {
+                let Some(named) = crate::lookup::named_of(root) else { return };
+                let shown = crate::lookup::pushed_shown(full.syncer.roster(), &peer, &named);
+                Carried::Lookup(crate::lookup::Message::Root { named, shown }.encode())
+            }
+            (At::Light(_), _) => return,
+            (At::Full(_), _) => Carried::Roster(shaped.encode()),
+        };
+        self.queue.push(Envelope { from: At::Full(from), to, carried });
     }
 
     /// Delivers what was sent until nothing is left in flight. Returns the
@@ -724,16 +774,14 @@ impl Simulation {
                 }
             }
             (At::Full(at), Carried::Behind(since)) => {
-                // As `Node::roots_source` answers it: within one frame.
-                let roots = self
+                // As `Node::roots_source` answers it in version 5: by name.
+                let answer = self
                     .fulls
                     .get(at)
-                    .map(|full| full.syncer.roster().roots_after(&since))
+                    .map(|full| {
+                        crate::lookup::named_after(full.syncer.roster(), &since, ANSWER_ROOM)
+                    })
                     .unwrap_or_default();
-                let answer = crate::lookup::encode_roots_within(
-                    &roots,
-                    transport_convesso::frame::MAX_ROOTS,
-                );
                 self.queue.push(Envelope { from: to, to: from, carried: Carried::Roots(answer) });
             }
             (At::Light(at), carried) => self.light_receives(at, from, carried),
@@ -764,10 +812,10 @@ impl Simulation {
         let now = self.now;
         let Some(light) = self.lights.get_mut(at) else { return };
         match carried {
-            Carried::Roster(payload) => {
-                let Ok(Message::Snapshot(root)) = Message::decode(&payload) else { return };
-                light.engine.root_pushed(peer, &root, now);
-            }
+            // Nothing on the roster channel is for a light member of version
+            // 5: a root is pushed on the lookup channel.
+            Carried::Roster(_) => return,
+            // An answer, or a root pushed by its name with its own proof.
             Carried::Lookup(answer) => light.engine.lookup(peer, &answer, now),
             Carried::Shown(shown) => {
                 // As the light member's transport judges it as a session opens:
@@ -785,14 +833,21 @@ impl Simulation {
                 }
                 return;
             }
+            // The roots named, read in pieces as `ASK` and `PIECE` carry them,
+            // each piece answered at once by the full member that named them.
             Carried::Roots(roots) => {
-                let shown = self
-                    .fulls
-                    .get(full)
-                    .map(|full| crate::snapshots::shown_of(full.syncer.roster(), &full.id))
-                    .unwrap_or_default();
+                let names = crate::lookup::decode_named(&roots).unwrap_or_default();
+                let Some(full) = self.fulls.get(full) else { return };
                 let Some(light) = self.lights.get_mut(at) else { return };
-                let _taken = light.engine.take_roots(&shown, &roots, now);
+                let room = light.engine.head_room();
+                let mut catching = light_node::catching::Catching::new(names, room);
+                let mut next = catching.next(light.engine.member());
+                while let light_node::catching::Next::Ask { stream, at } = next {
+                    let piece =
+                        crate::lookup::root_piece(full.syncer.roster(), &stream, at, ANSWER_ROOM);
+                    next = catching.piece(light.engine.member_mut(), &piece);
+                }
+                light.engine.caught_up(peer, catching.taken(), now);
             }
             Carried::Behind(_) => return,
         }
@@ -809,6 +864,16 @@ impl Simulation {
             };
             match output {
                 Output::Send { peer, body, .. } => {
+                    let renewal = matches!(
+                        crate::lookup::Message::decode(&body),
+                        Some(crate::lookup::Message::Request {
+                            query: crate::lookup::Query::Ipv6(_),
+                            ..
+                        })
+                    );
+                    if renewal && let Some(light) = self.lights.get_mut(at) {
+                        light.asked = light.asked.saturating_add(1);
+                    }
                     if let Some(full) = self.fulls.iter().position(|full| full.id == peer) {
                         self.queue.push(Envelope {
                             from: At::Light(at),
@@ -826,7 +891,8 @@ impl Simulation {
                 | Output::Reconsider
                 | Output::StateChanged
                 | Output::WakeAt(_)
-                | Output::Found { .. } => {}
+                | Output::Found { .. }
+                | Output::RootHeld(_) => {}
             }
         }
     }
@@ -857,6 +923,7 @@ impl Simulation {
                 .map(|light| light.sent.saturating_add(light.received))
                 .collect(),
             renewed: self.lights.iter().map(|light| light.renewed).sum(),
+            asked: self.lights.iter().map(|light| light.asked).sum(),
         }
     }
 
@@ -879,6 +946,7 @@ impl Simulation {
             full_bytes: spread_of(&full_bytes),
             light_bytes: spread_of(&light_bytes),
             renewals: now.renewed.saturating_sub(before.renewed),
+            asked: now.asked.saturating_sub(before.asked),
             reached,
         }
     }
@@ -888,6 +956,7 @@ struct Counters {
     fulls: Vec<u64>,
     lights: Vec<u64>,
     renewed: u64,
+    asked: u64,
 }
 
 /// The average and the largest of `values`.
@@ -949,7 +1018,10 @@ mod tests {
         let act = simulation.revoke_and_rename(0, 1);
         println!("revoke and rename, to everyone: {act}  ({:?} so far)", started.elapsed());
         assert!(act.reached, "every member has it, the light ones pushed the root: {act:?}");
-        assert_eq!(act.renewals, 1, "the renamed member renews its proof, once");
+        assert_eq!(act.asked, 0, "the renamed member renews with the root pushed, asking nothing");
+        let (believed, renew) = simulation.strangers_meet(1_000);
+        println!("after it, boards that never met: {believed} believed, {renew} asked to renew");
+        assert_eq!(renew, 0, "every proof follows the root, so a stranger believes it");
         let next = simulation.hour();
         println!("the hour after it: {next}");
         assert!(next.reached, "and keeps it: {next:?}");
@@ -964,6 +1036,10 @@ mod tests {
         let back = simulation.hour();
         println!("{} back after two roots: {back}", off.len());
         assert!(back.reached, "each catches up from the full members it keeps: {back:?}");
+        assert_eq!(back.asked, u64::try_from(off.len()).unwrap(), "each renews once, back");
+        let (believed, renew) = simulation.strangers_meet(1_000);
+        println!("then, boards that never met: {believed} believed, {renew} asked to renew");
+        assert_eq!(renew, 0, "those back too");
         println!("roots held: {:?}", simulation.light_roots().values().collect::<Vec<_>>());
 
         let memory = simulation.light_memory();

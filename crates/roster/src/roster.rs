@@ -441,6 +441,11 @@ pub struct Roster {
     /// The latest roots this roster took, oldest first, whatever compaction
     /// did: what it serves a light member that missed some.
     recent_roots: VecDeque<SignedSnapshot>,
+    /// Valid roots lighter than the one held that it does not follow, oldest
+    /// first: siblings, where admins acted at once. The next root this node
+    /// signs follows them too, so that a member which set one aside sees it
+    /// joined; they are let go once a root taken here names them.
+    siblings: VecDeque<SignedSnapshot>,
     /// Batches whose header is in and whose entries are not all in yet.
     incomplete: HashMap<OperationId, Incomplete>,
     /// Local time at which the snapshot was accepted.
@@ -556,6 +561,7 @@ impl Roster {
             snapshot_state: None,
             checkpoints: VecDeque::new(),
             recent_roots: VecDeque::new(),
+            siblings: VecDeque::new(),
             incomplete: HashMap::new(),
             snapshot_received_at: None,
             attestation: None,
@@ -834,8 +840,22 @@ impl Roster {
         if let Some(held) = &self.snapshot
             && weight < (held.body().generation, held.body().root)
         {
+            if !self.precedes_held(&signed.body().root) {
+                self.keep_sibling(signed);
+            }
             return SnapshotAdmission::Lighter { seq };
         }
+        // The root held until now, where this one does not follow it, is a
+        // sibling from here on; those this one follows are joined.
+        if let Some(held) = self.snapshot.take()
+            && !signed.body().previous.contains(&held.body().root)
+        {
+            self.keep_sibling(held);
+        }
+        let follows = &signed.body().previous;
+        self.siblings.retain(|sibling| {
+            !follows.contains(&sibling.body().root) && sibling.body().root != signed.body().root
+        });
 
         if verified {
             self.checkpoints.push_back(signed.clone());
@@ -856,6 +876,70 @@ impl Roster {
         } else {
             SnapshotAdmission::AdoptedUnverified { seq }
         }
+    }
+
+    /// The most siblings kept: what a root may name besides the one held.
+    const MAX_SIBLINGS: usize = limits::MAX_SNAPSHOT_HEADS.saturating_sub(1);
+
+    /// Keeps a valid root this node does not follow as a sibling, once,
+    /// within [`Self::MAX_SIBLINGS`].
+    fn keep_sibling(&mut self, root: SignedSnapshot) {
+        if self.siblings.iter().any(|sibling| sibling.body().root == root.body().root) {
+            return;
+        }
+        self.siblings.push_back(root);
+        while self.siblings.len() > Self::MAX_SIBLINGS {
+            self.siblings.pop_front();
+        }
+    }
+
+    /// Whether `root` is one the root held follows, as far as the roots this
+    /// node took tell: an older root of its own chain, not a sibling.
+    fn precedes_held(&self, root: &crate::merkle::Hash) -> bool {
+        let Some(held) = &self.snapshot else { return false };
+        let mut reached: Vec<crate::merkle::Hash> = held.body().previous.clone();
+        let mut at = 0;
+        while let Some(hash) = reached.get(at).copied() {
+            if hash == *root {
+                return true;
+            }
+            if let Some(taken) = self.recent_roots.iter().find(|taken| taken.body().root == hash) {
+                for previous in &taken.body().previous {
+                    if !reached.contains(previous) {
+                        reached.push(*previous);
+                    }
+                }
+            }
+            at = at.saturating_add(1);
+        }
+        false
+    }
+
+    /// The valid roots lighter than the one held that it does not follow,
+    /// oldest first: what the next root signed here follows besides the one
+    /// held ([`Snapshot::following_all`]).
+    pub fn siblings(&self) -> impl Iterator<Item = &SignedSnapshot> {
+        self.siblings.iter()
+    }
+
+    /// The siblings, each by its state root and as signed: what a node keeps
+    /// beside the root it holds, so a restart does not forget them.
+    #[must_use]
+    pub fn siblings_signed(&self) -> Vec<(crate::merkle::Hash, Vec<u8>)> {
+        self.siblings.iter().map(|sibling| (sibling.body().root, sibling.to_bytes())).collect()
+    }
+
+    /// The siblings whose state this node can derive, with it: those a root
+    /// signed here can follow, its signer proved and its delta made in them.
+    #[must_use]
+    pub fn siblings_with_states(&self) -> Vec<(SignedSnapshot, RosterState)> {
+        self.siblings
+            .iter()
+            .filter_map(|sibling| {
+                let state = self.derive_covered_state(sibling)?;
+                (state.root() == sibling.body().root).then(|| (sibling.clone(), state))
+            })
+            .collect()
     }
 
     /// How much of a snapshot's covered set this node holds.
@@ -1055,6 +1139,44 @@ impl Roster {
         evidence(&state, &root)
     }
 
+    /// `device`'s leaf, its proof and the hash of the root this roster holds,
+    /// what [`Self::evidence_for`] gives with the root's hash in place of its
+    /// bytes, made without copying them: a light member is handed this for a
+    /// lookup, a footing or a renewal (`light-streaming`), and a root may be
+    /// tens of kilobytes. `None` where `device` is not in that root, or no
+    /// root is held.
+    #[must_use]
+    pub fn shown_for(&self, device: &DeviceId) -> Option<crate::membership::Shown> {
+        let against = self.snapshot.as_ref()?.body().root;
+        let shown = |state: &RosterState| {
+            Some(crate::membership::Shown {
+                leaf: state.leaf(device)?,
+                proof: crate::membership::MembershipProof::of(state, device)?,
+                against,
+            })
+        };
+        if let Some(state) = self.held_state() {
+            return shown(state);
+        }
+        let (_, state) = self.state_for_root(&against)?;
+        shown(&state)
+    }
+
+    /// [`Self::shown_for`] where this roster keeps the state of the root it
+    /// holds, and `None` where it would have to copy one: what a full member
+    /// adds to every push of a root to a light member, which it makes for each
+    /// of them after every act (`light-streaming` D8).
+    #[must_use]
+    pub fn held_shown_for(&self, device: &DeviceId) -> Option<crate::membership::Shown> {
+        let against = self.snapshot.as_ref()?.body().root;
+        let state = self.held_state()?;
+        Some(crate::membership::Shown {
+            leaf: state.leaf(device)?,
+            proof: crate::membership::MembershipProof::of(state, device)?,
+            against,
+        })
+    }
+
     /// The state the root this roster holds commits to, read where it is kept
     /// rather than copied out. `None` where it is not kept, which
     /// [`Self::state_for_root`] still answers, with a copy.
@@ -1074,14 +1196,68 @@ impl Roster {
     /// The roots this roster took after `since`, oldest first, as bytes: the
     /// chain a light member that remembers `since` needs to reach the current
     /// one. Every root remembered, where `since` is not among them.
+    ///
+    /// The siblings it holds come first: a root joining them proves its signer
+    /// in the first it follows, which may be one of them, and a member that
+    /// never saw it could not place the root that joins it.
     #[must_use]
     pub fn roots_after(&self, since: &crate::merkle::Hash) -> Vec<Vec<u8>> {
+        self.signed_after(since).into_iter().map(SignedSnapshot::to_bytes).collect()
+    }
+
+    /// [`Self::roots_after`], by their names: each root's state root and the
+    /// id of its stream (`crate::stream`), which a light member asks its
+    /// pieces under.
+    #[must_use]
+    pub fn roots_named_after(
+        &self,
+        since: &crate::merkle::Hash,
+    ) -> Vec<(crate::merkle::Hash, crate::stream::StreamId)> {
+        self.signed_after(since)
+            .into_iter()
+            .map(|root| (root.body().root, root.stream_id()))
+            .collect()
+    }
+
+    /// At most `room` bytes of the stream `stream` of a root this roster took
+    /// or keeps as a sibling, from `at` on: what it serves a light member
+    /// reading that root in pieces. Cut from the root held, its stream's id
+    /// taken when it was verified: serving a piece costs the piece. `None`
+    /// where it holds no such root any more.
+    #[must_use]
+    pub fn root_piece(
+        &self,
+        stream: &crate::stream::StreamId,
+        at: usize,
+        room: usize,
+    ) -> Option<Vec<u8>> {
+        self.recent_roots
+            .iter()
+            .rev()
+            .chain(self.siblings.iter())
+            .find(|root| root.stream_id() == *stream)
+            .map(|root| root.stream_piece(at, room))
+    }
+
+    /// The roots served after `since`, siblings first: as
+    /// [`Self::roots_after`] says.
+    fn signed_after(&self, since: &crate::merkle::Hash) -> Vec<&SignedSnapshot> {
         let start = self
             .recent_roots
             .iter()
             .position(|root| root.body().root == *since)
             .map_or(0, |at| at.saturating_add(1));
-        self.recent_roots.iter().skip(start).map(SignedSnapshot::to_bytes).collect()
+        let after = || self.recent_roots.iter().skip(start);
+        // A sibling taken after `since`, held until a heavier one came, is
+        // served in its place there.
+        self.siblings
+            .iter()
+            .filter(|sibling| {
+                sibling.body().root != *since
+                    && !after().any(|taken| taken.body().root == sibling.body().root)
+            })
+            .chain(after())
+            .collect()
     }
 
     /// The bytes of an operation held pending, as they arrived.

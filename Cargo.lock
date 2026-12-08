@@ -447,7 +447,7 @@ dependencies = [
 [[package]]
 name = "convesso-core"
 version = "0.0.0"
-source = "git+https://github.com/nohostalgia/convesso?rev=a4a5901d06f17f98bc3201af8072332fb632da0c#a4a5901d06f17f98bc3201af8072332fb632da0c"
+source = "git+https://github.com/nohostalgia/convesso?rev=f37931445d9f7d941764b0559cee14334ee3bf85#f37931445d9f7d941764b0559cee14334ee3bf85"
 dependencies = [
  "blake2",
  "chacha20poly1305",
@@ -461,7 +461,7 @@ dependencies = [
 [[package]]
 name = "convesso-relay"
 version = "0.0.0"
-source = "git+https://github.com/nohostalgia/convesso?rev=a4a5901d06f17f98bc3201af8072332fb632da0c#a4a5901d06f17f98bc3201af8072332fb632da0c"
+source = "git+https://github.com/nohostalgia/convesso?rev=f37931445d9f7d941764b0559cee14334ee3bf85#f37931445d9f7d941764b0559cee14334ee3bf85"
 dependencies = [
  "convesso-core",
 ]
@@ -469,7 +469,7 @@ dependencies = [
 [[package]]
 name = "convesso-stream"
 version = "0.0.0"
-source = "git+https://github.com/nohostalgia/convesso?rev=a4a5901d06f17f98bc3201af8072332fb632da0c#a4a5901d06f17f98bc3201af8072332fb632da0c"
+source = "git+https://github.com/nohostalgia/convesso?rev=f37931445d9f7d941764b0559cee14334ee3bf85#f37931445d9f7d941764b0559cee14334ee3bf85"
 dependencies = [
  "convesso-core",
 ]
@@ -477,7 +477,7 @@ dependencies = [
 [[package]]
 name = "convesso-tokio"
 version = "0.0.0"
-source = "git+https://github.com/nohostalgia/convesso?rev=a4a5901d06f17f98bc3201af8072332fb632da0c#a4a5901d06f17f98bc3201af8072332fb632da0c"
+source = "git+https://github.com/nohostalgia/convesso?rev=f37931445d9f7d941764b0559cee14334ee3bf85#f37931445d9f7d941764b0559cee14334ee3bf85"
 dependencies = [
  "convesso-core",
  "convesso-relay",
@@ -658,6 +658,7 @@ dependencies = [
  "tracing",
  "transport",
  "transport-convesso",
+ "transport-wire",
  "tunnel",
  "url",
  "zeroize",
@@ -1700,7 +1701,6 @@ dependencies = [
  "blake3",
  "identity",
  "roster",
- "roster-sync",
  "transport-wire",
  "tunnel",
 ]
@@ -2224,9 +2224,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkcs8"
@@ -2558,6 +2558,7 @@ name = "roster"
 version = "0.7.0"
 dependencies = [
  "blake3",
+ "curve25519-dalek",
  "ed25519-dalek",
  "hex",
  "minicbor",
@@ -2565,6 +2566,7 @@ dependencies = [
  "portable-atomic-util",
  "proptest",
  "serde_json",
+ "sha2",
  "signature",
 ]
 
@@ -2740,9 +2742,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

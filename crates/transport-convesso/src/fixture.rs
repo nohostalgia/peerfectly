@@ -157,6 +157,15 @@ impl Network {
         relay: Option<&str>,
         more: &dyn Fn(&NodeIdentity, &NodeIdentity) -> Vec<OperationBody>,
     ) -> Self {
+        Self::keeping(relay, more).0
+    }
+
+    /// [`Self::found_with`], with the roster that founded it and holds its
+    /// root: for a test that signs roots after it.
+    pub fn keeping(
+        relay: Option<&str>,
+        more: &dyn Fn(&NodeIdentity, &NodeIdentity) -> Vec<OperationBody>,
+    ) -> (Self, Roster) {
         let founder = Arc::new(NodeIdentity::generate().expect("generates"));
         let joiner = Arc::new(NodeIdentity::generate().expect("generates"));
         let third = Arc::new(NodeIdentity::generate().expect("generates"));
@@ -250,7 +259,7 @@ impl Network {
                 (device.device_id(), evidence.shown().expect("its root reads").to_bytes())
             })
             .collect();
-        Self { founder, joiner, third, state, root, evidence }
+        (Self { founder, joiner, third, state, root, evidence }, node)
     }
 
     /// Founds a network on `relay`.

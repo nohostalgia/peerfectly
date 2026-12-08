@@ -149,6 +149,14 @@ impl<K: Keys> Member<K> {
         built
     }
 
+    /// The same member, giving a root's head at most `room` bytes as it reads
+    /// one: what a board holds of a head (`Engine::with_head_room`).
+    #[must_use]
+    pub fn with_head_room(mut self, room: usize) -> Self {
+        self.engine = self.engine.with_head_room(room);
+        self
+    }
+
     /// The tunnel's rule, made again over the state the member now knows: its
     /// prefix, and who holds which IPv4 address.
     fn follow_state(&mut self) {
@@ -225,7 +233,7 @@ impl<K: Keys> Member<K> {
         }
     }
 
-    /// What became of the last root pushed, once (`engine::Engine::take_heard`).
+    /// The next line a board has to say, once (`engine::Engine::take_heard`).
     pub fn take_heard(&mut self) -> Option<alloc::string::String> {
         self.engine.take_heard()
     }
@@ -289,7 +297,7 @@ impl<K: Keys> Member<K> {
         if let Some(key) = self.transport_key(&device)
             && !self.sessions.dialling(&key)
         {
-            self.sessions.dial(ids(), key, now);
+            self.sessions.dial(ids(), key);
             self.drive(now);
         }
         false
@@ -321,11 +329,7 @@ impl<K: Keys> Member<K> {
     #[must_use]
     pub fn next_deadline(&self) -> Option<u64> {
         let rested = self.resting.values().filter_map(|rest| rest.until);
-        [self.engine.next_deadline(), self.sessions.next_deadline()]
-            .into_iter()
-            .flatten()
-            .chain(rested)
-            .min()
+        self.engine.next_deadline().into_iter().chain(rested).min()
     }
 
     /// A start: the engine's, then whom to keep in touch with dialled.
@@ -357,7 +361,6 @@ impl<K: Keys> Member<K> {
 
     /// The time is `now`.
     pub fn tick(&mut self, now: u64, ids: &mut dyn FnMut() -> u64) {
-        self.sessions.tick(now);
         self.engine.tick(now);
         self.drive(now);
         self.keep_in_touch(now, ids);
@@ -379,7 +382,7 @@ impl<K: Keys> Member<K> {
             if self.sessions.dialling(&key) {
                 continue;
             }
-            self.sessions.dial(ids(), key, now);
+            self.sessions.dial(ids(), key);
         }
         // Waits over, of a member called again just now or of one no longer
         // chosen: nothing is woken for them any more. How long the next lasts
@@ -435,6 +438,9 @@ impl<K: Keys> Member<K> {
     /// neither has anything left, and queues what is the host's.
     fn drive(&mut self, now: u64) {
         loop {
+            // One root read at a time: a reading ended by a deadline, a peer
+            // lost or the engine lets the next one start.
+            self.sessions.settle(&mut self.engine, now);
             let mut moved = false;
             while let Some(output) = self.sessions.poll_output() {
                 moved = true;
@@ -520,18 +526,13 @@ impl<K: Keys> Member<K> {
                     self.out.push_back(Action::WakeAt(until));
                 }
             }
+            // A root comes by its name on the lookup channel, and is read in
+            // pieces (`light-streaming`): nothing on the roster channel is for
+            // a member holding no roster.
             Output::Payload { device, bytes, .. } => match unframe(&bytes) {
-                Some((Channel::Roster, body)) => {
-                    if let Ok(roster_sync::message::Message::Snapshot(root)) =
-                        roster_sync::message::Message::decode(body)
-                    {
-                        self.engine.root_pushed(device, &root, now);
-                    }
-                }
                 Some((Channel::Lookup, body)) => self.engine.lookup(device, body, now),
-                Some((Channel::Neighbour, _)) | None => {}
+                Some((Channel::Roster | Channel::Neighbour, _)) | None => {}
             },
-            Output::WakeAt(at) => self.out.push_back(Action::WakeAt(at)),
         }
     }
 
@@ -555,13 +556,23 @@ impl<K: Keys> Member<K> {
                 self.follow_state();
                 self.out.push_back(Action::StateChanged);
             }
-            engine::Output::Reconsider => self.sessions.reconsider(&self.engine),
+            engine::Output::Reconsider => {
+                for (device, against) in self.sessions.reconsider(&self.engine) {
+                    let line = alloc::format!(
+                        "session with {}: closed, its proof on {} no longer believed",
+                        engine::short(&device),
+                        against.map_or_else(|| "nothing".into(), |root| engine::hash_short(&root))
+                    );
+                    self.engine.hear(line);
+                }
+            }
             engine::Output::StateChanged => {
                 self.follow_state();
                 self.out.push_back(Action::StateChanged);
             }
             engine::Output::WakeAt(at) => self.out.push_back(Action::WakeAt(at)),
-            engine::Output::Found { .. } => {}
+            // A board asks for no root whole.
+            engine::Output::Found { .. } | engine::Output::RootHeld(_) => {}
         }
     }
 

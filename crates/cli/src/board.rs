@@ -211,6 +211,13 @@ impl Cli<'_> {
             Ok(Line::Keys { signing, transport, attestation, serial, room }) => {
                 Board { signing, transport, attestation, serial, room }
             }
+            Ok(Line::Older(version)) => {
+                return Err(format!(
+                    "the board on {port} runs firmware of an older release (its cable speaks \
+                     version {version}): bring its firmware, or its sketch's Peerfectly \
+                     library, up to this release, then run this again"
+                ));
+            }
             Ok(_) | Err(_) => {
                 return Err(format!(
                     "the board on {port} does not say its keys: is it provisioned already? A \
@@ -244,21 +251,29 @@ impl Cli<'_> {
         let chosen = light_node::seeking::anchors_for(&device, &params.anchors);
         let mut anchors = Vec::new();
         for text in &provisioning.anchors {
-            let evidence = bytes(text, "anchor evidence")?;
-            if Evidence::from_bytes(&evidence).is_ok_and(|shown| {
-                params.anchors.is_empty() || chosen.contains(&shown.leaf.record.id)
-            }) {
-                anchors.push(evidence);
+            // Given as a leaf, its proof and its root's hash: a board holds no
+            // root whole (`light-streaming`).
+            let Ok(shown) = Evidence::from_bytes(&bytes(text, "anchor evidence")?)
+                .and_then(|evidence| evidence.shown())
+            else {
+                continue;
+            };
+            if params.anchors.is_empty() || chosen.contains(&shown.leaf.record.id) {
+                anchors.push(shown.to_bytes());
             }
         }
         anchors.truncate(ANCHORS_GIVEN);
+        // The root as its stream, named in what is given, sent in lines after it.
+        let root = roster::stream::RootStream::of(&bytes(&provisioning.root, "root")?)
+            .map_err(|_| "the root does not read")?;
         let given = Given {
             relay_key,
             relay: relay_address,
             // The sketch connects the board; the firmware is given its link by a station.
             link: String::new(),
             passphrase: String::new(),
-            root: bytes(&provisioning.root, "root")?,
+            stream: root.id(),
+            length: u32::try_from(root.len()).map_err(|_| "the root is too long")?,
             devices_root: bytes(&provisioning.devices_root, "devices root")?
                 .try_into()
                 .map_err(|_| "the devices root does not read")?,
@@ -269,7 +284,11 @@ impl Cli<'_> {
         // Sent, and sent again where the answer was missed: the board answers
         // the same again, and refuses anything else.
         let mut taken = false;
-        let line = format!("{}\n", Line::Provision(given.clone()).text());
+        let mut line = format!("{}\n", Line::Provision(given.clone()).text());
+        for piece in light_node::provision::root_lines(root.as_bytes()) {
+            line.push_str(&piece.text());
+            line.push('\n');
+        }
         'sending: for _ in 0..SENDS {
             for piece in line.as_bytes().chunks(PIECE) {
                 cable

@@ -646,18 +646,25 @@ impl Syncer {
                 reason: Error::Roster(reason.clone()),
             });
         } else {
-            // What arrived, so a caller that keeps it keeps what was signed.
-            reception.snapshot = Some(bytes.to_vec());
+            let adopted = matches!(
+                admission,
+                roster::roster::SnapshotAdmission::Accepted { .. }
+                    | roster::roster::SnapshotAdmission::AdoptedUnverified { .. }
+            );
+            // What arrived, so a caller that keeps it keeps what was signed:
+            // only where it is now the root held. One already held, signed
+            // again by another admin, or lighter, was once written in place of
+            // the one held, and a restart would have gone back to it
+            // (`light-streaming`, testbed, 2026-12-06).
+            if adopted {
+                reception.snapshot = Some(bytes.to_vec());
+            }
             // A snapshot can complete operations that were waiting on it.
             self.settle();
             // A root newly adopted reaches every other session at once, light
             // members' above all: it is all they are given. One already held
             // or lighter goes nowhere, which is what ends a cycle.
-            if matches!(
-                admission,
-                roster::roster::SnapshotAdmission::Accepted { .. }
-                    | roster::roster::SnapshotAdmission::AdoptedUnverified { .. }
-            ) {
+            if adopted {
                 reception.forward = Some(Message::Snapshot(bytes.to_vec()));
             }
             // A full member holding nothing, given the root it was told to
@@ -720,6 +727,12 @@ impl Syncer {
             // The one held, sent again by an admin on opening a session:
             // nothing to keep, nothing to forward, nothing refused.
             AttestationAdmission::AlreadyHeld { .. } => {}
+            // Older than the one held: what a peer behind still carries, a
+            // device just joined above all, which holds the one its join gave
+            // it. Nobody misbehaved and nothing here changes; told as a
+            // refusal, it read as a fault on every admin a newcomer met
+            // (`light-streaming`, testbed, 2026-12-06).
+            AttestationAdmission::Refused { reason: roster::Error::SnapshotSequenceRegressed } => {}
             AttestationAdmission::Refused { reason } => {
                 reception.refusals.push(Refusal {
                     peer,

@@ -38,10 +38,10 @@ rust-version = "1.95"
 [workspace.dependencies]
 # The transport, from its repository, fixed to one commit: a new one is taken on
 # purpose, never by an update.
-convesso-core = { git = "https://github.com/nohostalgia/convesso", rev = "a4a5901d06f17f98bc3201af8072332fb632da0c" }
-convesso-stream = { git = "https://github.com/nohostalgia/convesso", rev = "a4a5901d06f17f98bc3201af8072332fb632da0c" }
-convesso-tokio = { git = "https://github.com/nohostalgia/convesso", rev = "a4a5901d06f17f98bc3201af8072332fb632da0c" }
-convesso-relay = { git = "https://github.com/nohostalgia/convesso", rev = "a4a5901d06f17f98bc3201af8072332fb632da0c" }
+convesso-core = { git = "https://github.com/nohostalgia/convesso", rev = "f37931445d9f7d941764b0559cee14334ee3bf85" }
+convesso-stream = { git = "https://github.com/nohostalgia/convesso", rev = "f37931445d9f7d941764b0559cee14334ee3bf85" }
+convesso-tokio = { git = "https://github.com/nohostalgia/convesso", rev = "f37931445d9f7d941764b0559cee14334ee3bf85" }
+convesso-relay = { git = "https://github.com/nohostalgia/convesso", rev = "f37931445d9f7d941764b0559cee14334ee3bf85" }
 # Canonical CBOR. Chosen over serde-based codecs so encoding stays byte-exact and
 # under our control.
 minicbor = { version = "2.3.0", features = ["alloc"] }

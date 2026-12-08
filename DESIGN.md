@@ -418,9 +418,15 @@ Admins are always full.
 - **No renewal parameter.** A peer's proof is accepted while the light member still remembers the
   changes from that proof's root to its own. How many it remembers is bounded by its memory. A home
   network practically never asks it to renew; a busy fleet asks within hours.
-- **It receives roots, not operations,** and asks for what it needs.
-- **It is checked at every session.** Each side of a session sends its leaf, proof and root as the
-  first frame, before any payload. A full member always sends its own, because the other side may be
+- **It receives roots, not operations,** and asks for what it needs. It never holds a root whole:
+  it is told of one by its name, reads its head, then the devices its delta names in pieces,
+  verifying the signature over every byte as they come, and keeps of the delta only itself and the
+  devices it knows. Its own proof follows the root it holds: pushed with the root, or renewed
+  once where the root came without it, so a peer that never met it believes it. A peer whose
+  proof is older than a delta kept so renews it; while two admins' roots are not yet joined, it
+  waits for the root that joins them.
+- **It is checked at every session.** Each side of a session sends its leaf, proof and the hash of
+  its root as the first frame, before any payload. A full member always sends its own, because the other side may be
   light. The peer's access groups, held in that leaf, decide what it may open towards this member
   (§5.5).
 - **It holds the policy by its root,** and the leaves of its own groups, each with its proof, as the

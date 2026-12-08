@@ -23,7 +23,10 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use transport::error::{Error, Result as SessionResult};
 use transport::limits;
-use transport::session::{CatchingUp, Path, RootsAfter, Session, Transport};
+use transport::session::{
+    CatchStep, CatchingUp, Path, RootCatching, RootsServed, Session, Transport,
+};
+use transport_wire::frame::PREVIOUS_VERSION;
 
 use crate::error::{BuildError, Result};
 use crate::frame::{Frame, MAX_MESSAGE, OWN, Reason, SessionId, Stream, VERSION};
@@ -108,12 +111,14 @@ enum Answer {
 }
 
 /// An open from a peer, held while the roots its evidence rests on are asked
-/// for.
+/// for and read.
 struct HeldOpen {
     peer: PeerId,
     version: u8,
     evidence: Vec<u8>,
     since: tokio::time::Instant,
+    /// The roots named being read, once named.
+    catching: Option<Box<dyn RootCatching>>,
 }
 
 /// A dial of this node waiting for its roots: whom it asked, and where they go.
@@ -125,6 +130,8 @@ struct Dial {
     peer: PeerId,
     /// Where the answer goes.
     answer: oneshot::Sender<Answer>,
+    /// The version of the session protocol it opened in.
+    version: u8,
 }
 
 /// What the transport and its tasks share.
@@ -143,8 +150,13 @@ struct Shared {
     /// For a node holding no roster: how it catches up on a root it cannot
     /// place, while a session opens.
     catching: std::sync::RwLock<Option<CatchingUp>>,
-    /// For a node holding a roster: the roots it answers that with.
-    roots: std::sync::RwLock<Option<RootsAfter>>,
+    /// For a node holding a roster: the roots it answers that with, and their
+    /// pieces.
+    roots: std::sync::RwLock<Option<RootsServed>>,
+    /// For a node holding a roster: the peers that refused an `OPEN` of this
+    /// version, opened in the one before from then on. Only a node of that
+    /// version holds a roster and answers it, so only such a one is told.
+    previous: std::sync::Mutex<HashSet<PeerId>>,
     /// Dials of this node waiting for the roots they asked for, by session.
     catch_ups: std::sync::Mutex<HashMap<SessionId, CatchUp>>,
     /// Opens held while their roots are asked for, by session.
@@ -383,6 +395,7 @@ impl ConvessoTransport {
             roots: std::sync::RwLock::new(None),
             catch_ups: std::sync::Mutex::new(HashMap::new()),
             held_opens: std::sync::Mutex::new(HashMap::new()),
+            previous: std::sync::Mutex::new(HashSet::new()),
             refusals: std::sync::Mutex::new(HashMap::new()),
             answered: std::sync::Mutex::new(HashSet::new()),
             unknown: std::sync::Mutex::new(HashMap::new()),
@@ -454,9 +467,9 @@ impl ConvessoTransport {
     }
 }
 
-#[async_trait]
-impl Transport for ConvessoTransport {
-    async fn connect(&self, peer: &PublicKey) -> SessionResult<Box<dyn Session>> {
+impl ConvessoTransport {
+    /// Dials `peer` in the session protocol's `version`.
+    async fn connect_in(&self, peer: &PublicKey, version: u8) -> SessionResult<Box<dyn Session>> {
         let bytes: [u8; 32] = peer.as_bytes().try_into().map_err(|_| Error::PeerUnreachable {
             cause: Some("the key is not 32 bytes".to_owned()),
         })?;
@@ -482,13 +495,14 @@ impl Transport for ConvessoTransport {
         let id = session_id();
         let (answer, answered) = oneshot::channel();
         if let Ok(mut dials) = shared.dials.lock() {
-            dials.insert(id, Dial { peer: address.peer_id(), answer });
+            dials.insert(id, Dial { peer: address.peer_id(), answer, version });
         }
         // Registered before the far end can answer, so nothing it sends right
         // after taking the session is dropped for want of somewhere to go.
         let live = verdict.as_ref().ok().map(|device| {
             let live =
                 Live::new(id, *device, address, shared.context.clone(), Arc::clone(&shared.wire));
+            live.set_version(version);
             if let Ok(mut sessions) = shared.sessions.lock() {
                 sessions.insert(id, Arc::clone(&live));
             }
@@ -504,8 +518,7 @@ impl Transport for ConvessoTransport {
         };
 
         let open =
-            Frame::Open { version: VERSION, id, limits: OWN, evidence: own_evidence(shared) }
-                .encode();
+            Frame::Open { version, id, limits: OWN, evidence: own_evidence(shared) }.encode();
         if let Err(cause) = send_framed(shared, address, open).await {
             forget();
             return Err(Error::PeerUnreachable { cause: Some(cause.to_string()) });
@@ -570,6 +583,37 @@ impl Transport for ConvessoTransport {
                 shared.outbound.send(Out::Message(address, close));
                 Err(refusal)
             }
+        }
+    }
+}
+
+#[async_trait]
+impl Transport for ConvessoTransport {
+    /// Dials in this version; a node holding a roster dials a peer that
+    /// refused it for its version again in the version before, and that peer
+    /// so from then on: a network mixing the two keeps its sessions.
+    async fn connect(&self, peer: &PublicKey) -> SessionResult<Box<dyn Session>> {
+        let holds_roster = self.shared.judge.is_none();
+        let address = <[u8; 32]>::try_from(peer.as_bytes())
+            .ok()
+            .and_then(|bytes| Address::parse(bytes).ok())
+            .map(|address| address.peer_id());
+        let older = |shared: &Shared| {
+            address.is_some_and(|address| {
+                shared.previous.lock().is_ok_and(|previous| previous.contains(&address))
+            })
+        };
+        if holds_roster && older(&self.shared) {
+            return self.connect_in(peer, PREVIOUS_VERSION).await;
+        }
+        match self.connect_in(peer, VERSION).await {
+            Err(Error::IncompatibleVersion) if holds_roster => {
+                if let (Some(address), Ok(mut previous)) = (address, self.shared.previous.lock()) {
+                    previous.insert(address);
+                }
+                self.connect_in(peer, PREVIOUS_VERSION).await
+            }
+            dialled => dialled,
         }
     }
 
@@ -648,7 +692,7 @@ impl Transport for ConvessoTransport {
         }
     }
 
-    fn serve_roots(&self, roots: RootsAfter) {
+    fn serve_roots(&self, roots: RootsServed) {
         if let Ok(mut held) = self.shared.roots.write() {
             *held = Some(roots);
         }
@@ -1202,15 +1246,40 @@ async fn judged_catching_up(
         waiting.insert(id, (address.peer_id(), tell));
     }
     let behind = Frame::Behind { id, root }.encode();
-    let asked = send_framed(shared, address, behind).await.is_ok();
-    let roots = if asked { tokio::time::timeout(CATCH_UP_PATIENCE, told).await.ok() } else { None };
+    let roots = asked(shared, address, id, behind, told).await;
+    let Some(roots) = roots else { return first };
+    // Each root named read in pieces, one at a time, then the evidence judged
+    // again (`light-streaming`).
+    let mut reading = (catching.begin)(evidence, &roots);
+    let mut step = reading.next();
+    while let CatchStep::Ask { stream, at } = step {
+        let (tell, told) = oneshot::channel();
+        if let Ok(mut waiting) = shared.catch_ups.lock() {
+            waiting.insert(id, (address.peer_id(), tell));
+        }
+        let ask = Frame::Ask { id, stream, at }.encode();
+        let Some(piece) = asked(shared, address, id, ask, told).await else { return first };
+        step = reading.piece(&piece);
+    }
+    judged(shared, peer, evidence)
+}
+
+/// Sends `frame`, a question of session `id`, to `address`, and waits for its
+/// answer on `told` for as long as a catching up waits: `None` where it could
+/// not be sent, or nothing came.
+async fn asked(
+    shared: &Shared,
+    address: Address,
+    id: SessionId,
+    frame: Vec<u8>,
+    told: oneshot::Receiver<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    let sent = send_framed(shared, address, frame).await.is_ok();
+    let answer = if sent { tokio::time::timeout(CATCH_UP_PATIENCE, told).await.ok() } else { None };
     if let Ok(mut waiting) = shared.catch_ups.lock() {
         waiting.remove(&id);
     }
-    match roots {
-        Some(Ok(roots)) if (catching.take)(evidence, &roots) => judged(shared, peer, evidence),
-        _ => first,
-    }
+    answer.and_then(|told| told.ok())
 }
 
 /// Holds an open whose evidence rests on a root this node cannot place, and
@@ -1235,7 +1304,13 @@ fn held_for_roots(
     }
     held.insert(
         id,
-        HeldOpen { peer, version, evidence: evidence.to_vec(), since: tokio::time::Instant::now() },
+        HeldOpen {
+            peer,
+            version,
+            evidence: evidence.to_vec(),
+            since: tokio::time::Instant::now(),
+            catching: None,
+        },
     );
     drop(held);
     let behind = Frame::Behind { id, root }.encode();
@@ -1243,19 +1318,37 @@ fn held_for_roots(
     true
 }
 
-/// Answers a peer that cannot place this node's root, with the roots after
-/// its own: once per session, and only for a session, or a dial, this node
-/// has with that peer.
-fn answer_behind(shared: &Shared, peer: PeerId, id: SessionId, root: [u8; 32]) {
-    let Some(source) = shared.roots.read().ok().and_then(|held| held.clone()) else { return };
-    let ours = session_of(shared, id, &peer).is_some()
-        || shared
-            .dials
-            .lock()
-            .is_ok_and(|dials| dials.get(&id).is_some_and(|dial| dial.peer == peer));
-    if !ours {
-        return;
+/// The version session `id` with `peer` was opened in, where this node holds
+/// that session or dials it: what is answered on it follows that version.
+fn version_of(shared: &Shared, id: SessionId, peer: &PeerId) -> Option<u8> {
+    if let Some(live) = session_of(shared, id, peer) {
+        return Some(live.version());
     }
+    shared
+        .dials
+        .lock()
+        .ok()
+        .and_then(|dials| dials.get(&id).filter(|dial| dial.peer == *peer).map(|dial| dial.version))
+}
+
+/// Answers a peer that cannot place this node's root, with the roots after
+/// its own — by their names in version 5, whole in version 4 — once per
+/// session, and only for a session, or a dial, this node has with that peer.
+///
+/// In version 5 every `BEHIND` is answered, as a board waits on no clock
+/// (`light-streaming` 11): with no names where this node serves no roots or
+/// they would not fit, and a session it does not hold is closed.
+fn answer_behind(shared: &Shared, peer: PeerId, id: SessionId, root: [u8; 32]) {
+    let Some(version) = version_of(shared, id, &peer) else {
+        unknown_session(shared, peer, id);
+        return;
+    };
+    let Some(source) = shared.roots.read().ok().and_then(|held| held.clone()) else {
+        if version == VERSION {
+            shared.outbound.send(Out::Reply(peer, Frame::Roots { id, roots: Vec::new() }.encode()));
+        }
+        return;
+    };
     let first = shared.answered.lock().is_ok_and(|mut answered| {
         if answered.len() >= MAX_ANSWERED {
             answered.clear();
@@ -1266,22 +1359,69 @@ fn answer_behind(shared: &Shared, peer: PeerId, id: SessionId, root: [u8; 32]) {
         return;
     }
     let outbound = Arc::clone(&shared.outbound);
-    // As many as the peer puts back together in one frame.
-    let room = crate::frame::MAX_ROOTS
-        .min(shared.wire.limits(&peer).frame_len().saturating_sub(crate::frame::PAYLOAD_HEADER));
+    // As many as one message of the peer's carries, as a piece in
+    // `answer_ask`: names in parts would have a board hold the parts joined
+    // and the names read out of them at once (`light-streaming` D6). A peer
+    // behind by more asks the names after the last it took, by lookup.
+    let limits = shared.wire.limits(&peer);
+    let room = crate::frame::MAX_ROOTS.min(
+        limits.message_len().min(limits.frame_len()).saturating_sub(crate::frame::PAYLOAD_HEADER),
+    );
     tokio::spawn(async move {
-        let roots = source(root, room).await;
-        // Whole roots fitting one frame are the source's to choose: cut here,
-        // the last would be half a root, and the rest unreadable with it.
+        let roots = (source.after)(root, room, version).await;
+        // What fits one frame is the source's to choose: cut here, the last
+        // would be half a root, and the rest unreadable with it. Too many,
+        // none is named, so the peer stops waiting.
         if roots.len() <= room {
             outbound.send(Out::Reply(peer, Frame::Roots { id, roots }.encode()));
+        } else if version == VERSION {
+            outbound.send(Out::Reply(peer, Frame::Roots { id, roots: Vec::new() }.encode()));
         }
     });
 }
 
-/// Roots that arrived for a dial or an open waiting on them; anything else is
-/// dropped.
-fn roots_arrived(shared: &Arc<Shared>, peer: PeerId, id: SessionId, roots: Vec<u8>) {
+/// Answers a peer reading a root this node named, as a session opens: a piece
+/// of its stream, within one message of the peer's; empty where this node no
+/// longer holds the root, serves none, or the piece would not fit. Only for a
+/// session, or a dial, of version 5 this node has with that peer; one it does
+/// not hold is closed. Every `ASK` is answered, as a board waits on no clock.
+///
+/// One message, not the frame the peer declared: a piece sent in parts makes
+/// the peer hold the parts put back together and the piece read out of them
+/// at once, beside the head it already holds — on a board, two blocks of
+/// 8 KB its heap may not have. A piece in one message is read where it lands.
+/// A peer declaring larger messages, a computer, is sent larger pieces.
+fn answer_ask(shared: &Shared, peer: PeerId, id: SessionId, stream: [u8; 32], at: u32) {
+    match version_of(shared, id, &peer) {
+        Some(VERSION) => {}
+        Some(_) => return,
+        None => {
+            unknown_session(shared, peer, id);
+            return;
+        }
+    }
+    let Some(source) = shared.roots.read().ok().and_then(|held| held.clone()) else {
+        shared.outbound.send(Out::Reply(peer, Frame::Piece { id, bytes: Vec::new() }.encode()));
+        return;
+    };
+    let outbound = Arc::clone(&shared.outbound);
+    let limits = shared.wire.limits(&peer);
+    let room = limits
+        .message_len()
+        .min(limits.frame_len())
+        .saturating_sub(transport_wire::frame::PIECE_HEADER);
+    tokio::spawn(async move {
+        let mut bytes = (source.piece)(stream, at, room).await;
+        if bytes.len() > room {
+            bytes = Vec::new();
+        }
+        outbound.send(Out::Reply(peer, Frame::Piece { id, bytes }.encode()));
+    });
+}
+
+/// The answer a dial of this node waits for on session `id`, from `peer`:
+/// handed to it. Whether one waited.
+fn answered_dial(shared: &Shared, peer: PeerId, id: SessionId, bytes: Vec<u8>) -> bool {
     let waiting = shared.catch_ups.lock().ok().and_then(|mut waiting| {
         if waiting.get(&id).is_some_and(|(from, _)| *from == peer) {
             waiting.remove(&id)
@@ -1289,24 +1429,68 @@ fn roots_arrived(shared: &Arc<Shared>, peer: PeerId, id: SessionId, roots: Vec<u
             None
         }
     });
-    if let Some((_, tell)) = waiting {
-        let _ = tell.send(roots);
+    match waiting {
+        Some((_, tell)) => {
+            let _ = tell.send(bytes);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Roots named that arrived for a dial or an open waiting on them; anything
+/// else is dropped. An open held starts reading them.
+fn roots_arrived(shared: &Arc<Shared>, peer: PeerId, id: SessionId, roots: Vec<u8>) {
+    if answered_dial(shared, peer, id, roots.clone()) {
         return;
     }
-    let held = shared.held_opens.lock().ok().and_then(|mut held| {
-        if held.get(&id).is_some_and(|open| open.peer == peer) { held.remove(&id) } else { None }
+    let Some(catching) = shared.catching.read().ok().and_then(|held| held.clone()) else { return };
+    let step = shared.held_opens.lock().ok().and_then(|mut held| {
+        let open = held.get_mut(&id).filter(|open| open.peer == peer && open.catching.is_none())?;
+        let mut reading = (catching.begin)(&open.evidence, &roots);
+        let step = reading.next();
+        open.catching = Some(reading);
+        Some(step)
     });
-    let Some(open) = held else { return };
-    let taken = shared
-        .catching
-        .read()
-        .ok()
-        .and_then(|held| held.clone())
-        .is_some_and(|catching| (catching.take)(&open.evidence, &roots));
-    if taken {
-        opened(shared, peer, open.version, id, &open.evidence, false);
-    } else {
-        refused(shared, peer, id, Reason::NotAMember);
+    if let Some(step) = step {
+        held_moved(shared, peer, id, step);
+    }
+}
+
+/// A piece of a root that arrived for a dial or an open waiting on it;
+/// anything else is dropped.
+fn piece_arrived(shared: &Arc<Shared>, peer: PeerId, id: SessionId, piece: Vec<u8>) {
+    if answered_dial(shared, peer, id, piece.clone()) {
+        return;
+    }
+    let step = shared.held_opens.lock().ok().and_then(|mut held| {
+        let open = held.get_mut(&id).filter(|open| open.peer == peer)?;
+        Some(open.catching.as_mut()?.piece(&piece))
+    });
+    if let Some(step) = step {
+        held_moved(shared, peer, id, step);
+    }
+}
+
+/// An open held moved on: the next piece asked, or, every root read, the
+/// open judged again.
+fn held_moved(shared: &Arc<Shared>, peer: PeerId, id: SessionId, step: CatchStep) {
+    match step {
+        CatchStep::Ask { stream, at } => {
+            if let Ok(mut held) = shared.held_opens.lock()
+                && let Some(open) = held.get_mut(&id)
+            {
+                // Reading moves on: so does the wait.
+                open.since = tokio::time::Instant::now();
+            }
+            shared.outbound.send(Out::Reply(peer, Frame::Ask { id, stream, at }.encode()));
+        }
+        CatchStep::Done => {
+            let held = shared.held_opens.lock().ok().and_then(|mut held| held.remove(&id));
+            if let Some(open) = held {
+                opened(shared, peer, open.version, id, &open.evidence, false);
+            }
+        }
     }
 }
 
@@ -1379,7 +1563,10 @@ fn opened(
     may_catch_up: bool,
 ) {
     let refuse = |reason: Reason| refused(shared, peer, id, reason);
-    if version != VERSION {
+    // A node holding a roster answers the version before too, in that version;
+    // one holding none speaks this one alone.
+    let answered = version == VERSION || (version == PREVIOUS_VERSION && shared.judge.is_none());
+    if !answered {
         refuse(Reason::Version);
         return;
     }
@@ -1432,6 +1619,7 @@ fn opened(
     let live = Live::new(id, device, address, shared.context.clone(), Arc::clone(&shared.wire));
     live.set_evidence(evidence.to_vec());
     live.set_inbound();
+    live.set_version(version);
     sessions.insert(id, Arc::clone(&live));
     let replaced = shared.accepted_from.lock().ok().and_then(|mut from| from.insert(peer, id));
     if let Some(older) = replaced.and_then(|older| sessions.get(&older).cloned()) {
@@ -1470,15 +1658,18 @@ async fn on_message(shared: &Arc<Shared>, peer: PeerId, data: &[u8]) {
     let Some(data) = shared.wire.join(peer, data, largest) else { return };
     match Frame::decode(&data) {
         Some(Frame::Open { version, id, limits, evidence }) => {
-            if version == VERSION {
-                shared.wire.heard(peer, limits);
+            if transport_wire::frame::is_read(version) {
+                shared.wire.heard(peer, limits, version);
             }
             opened(shared, peer, version, id, &evidence, true);
         }
         Some(Frame::Behind { id, root }) => answer_behind(shared, peer, id, root),
         Some(Frame::Roots { id, roots }) => roots_arrived(shared, peer, id, roots),
+        Some(Frame::Ask { id, stream, at }) => answer_ask(shared, peer, id, stream, at),
+        Some(Frame::Piece { id, bytes }) => piece_arrived(shared, peer, id, bytes),
         Some(Frame::Accept { id, limits, evidence }) => {
-            shared.wire.heard(peer, limits);
+            let version = version_of(shared, id, &peer).unwrap_or(VERSION);
+            shared.wire.heard(peer, limits, version);
             answer_dial(shared, id, &peer, Answer::Accepted(evidence));
         }
         Some(Frame::Refuse { id, reason }) => {

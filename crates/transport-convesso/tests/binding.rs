@@ -313,7 +313,8 @@ async fn a_peer_taking_small_messages_is_sent_a_large_payload_in_parts() {
     assert_eq!(limits, OWN, "and the founder says what it takes");
     let session = tokio::time::timeout(PATIENCE, founder.accept()).await.unwrap().unwrap();
 
-    let payload = vec![7u8; 10_000];
+    // Larger than a message the peer takes, within the frame it takes.
+    let payload = vec![7u8; 6_000];
     session.send(&payload).await.unwrap();
     let mut joiner = Joiner::new();
     let mut messages = 0_usize;
@@ -1095,8 +1096,36 @@ async fn a_light_member_cuts_off_a_peer_its_view_no_longer_believes() {
     );
 }
 
-/// A light member that believes the full one only once it has taken the
-/// chain `chain`, asking after `held`: the judge, and how it catches up.
+/// The stream the fake chain names, and the one piece of it.
+const STREAM: [u8; 32] = [8; 32];
+const PIECE: &[u8] = b"a piece of the root after seven";
+
+/// Reads the fake chain: one piece of [`STREAM`], and through once it is
+/// [`PIECE`].
+struct Reading {
+    caught_up: Arc<std::sync::atomic::AtomicBool>,
+    named: bool,
+}
+
+impl transport::session::RootCatching for Reading {
+    fn next(&mut self) -> transport::session::CatchStep {
+        if self.named {
+            transport::session::CatchStep::Ask { stream: STREAM, at: 0 }
+        } else {
+            transport::session::CatchStep::Done
+        }
+    }
+
+    fn piece(&mut self, bytes: &[u8]) -> transport::session::CatchStep {
+        if bytes == PIECE {
+            self.caught_up.store(true, Ordering::SeqCst);
+        }
+        transport::session::CatchStep::Done
+    }
+}
+
+/// A light member that believes the full one only once it has read the root
+/// `chain` names, asking after `held`: the judge, and how it catches up.
 fn catching_up_on(
     network: &Network,
     held: [u8; 32],
@@ -1122,27 +1151,41 @@ fn catching_up_on(
             Some(held)
         })
     };
-    let take = Arc::new(move |_: &[u8], roots: &[u8]| {
-        let taken = roots == chain;
-        if taken {
-            caught_up.store(true, Ordering::SeqCst);
-        }
-        taken
+    let begin: transport::session::BeginCatching = Arc::new(move |_: &[u8], roots: &[u8]| {
+        Box::new(Reading { caught_up: Arc::clone(&caught_up), named: roots == chain })
     });
-    (judge, transport::session::CatchingUp { behind, take }, asked)
+    (judge, transport::session::CatchingUp { behind, begin }, asked)
 }
 
-/// Roots served for `held` alone: `chain`.
-fn serving(held: [u8; 32], chain: &'static [u8]) -> transport::session::RootsAfter {
-    Arc::new(move |since: [u8; 32], _room: usize| {
-        Box::pin(async move { if since == held { chain.to_vec() } else { Vec::new() } })
-    })
+/// Roots served for `held` alone, in version 5: `chain` names them, and
+/// [`STREAM`] is [`PIECE`].
+fn serving(held: [u8; 32], chain: &'static [u8]) -> transport::session::RootsServed {
+    transport::session::RootsServed {
+        after: Arc::new(move |since: [u8; 32], _room: usize, version: u8| {
+            Box::pin(async move {
+                if since == held && version == transport_wire::frame::VERSION {
+                    chain.to_vec()
+                } else {
+                    Vec::new()
+                }
+            })
+        }),
+        piece: Arc::new(move |stream: [u8; 32], at: u32, room: usize| {
+            Box::pin(async move {
+                if stream == STREAM && at == 0 && room >= PIECE.len() {
+                    PIECE.to_vec()
+                } else {
+                    Vec::new()
+                }
+            })
+        }),
+    }
 }
 
 /// A light member shown evidence on a root it cannot place asks the peer for
-/// the roots after its own, takes them, and believes the peer: dialling, and
-/// dialled. Before, it refused every member holding roots it had missed, and
-/// had nobody left to ask (testbed, 18.1).
+/// the roots after its own, reads each it is named in pieces, and believes
+/// the peer: dialling, and dialled. Before, it refused every member holding
+/// roots it had missed, and had nobody left to ask (testbed, 18.1).
 #[tokio::test]
 async fn a_light_member_catches_up_while_a_session_opens() {
     const HELD: [u8; 32] = [7; 32];
@@ -1507,4 +1550,111 @@ async fn a_dial_with_no_answer_closes_what_carried_it() {
         !founder.convesso_live_with(&key).await,
         "the session that carried the unanswered dial is closed: the next dial handshakes afresh"
     );
+}
+
+/// The next frame `events` delivers that `wanted` holds of, the others passed
+/// over.
+async fn frame_where(events: &mut ContextEvents, wanted: impl Fn(&Frame) -> bool) -> Frame {
+    loop {
+        if let Some(frame) = next_frame(events).await
+            && wanted(&frame)
+        {
+            return frame;
+        }
+    }
+}
+
+/// Roots served whole to version 4 and by name to version 5, and a piece:
+/// what tells the version a session was opened in reached the source.
+fn versioned() -> transport::session::RootsServed {
+    transport::session::RootsServed {
+        after: Arc::new(|_since: [u8; 32], _room: usize, version: u8| {
+            Box::pin(async move {
+                if version == transport_wire::frame::PREVIOUS_VERSION {
+                    b"whole".to_vec()
+                } else {
+                    b"named".to_vec()
+                }
+            })
+        }),
+        piece: Arc::new(|_stream: [u8; 32], at: u32, _room: usize| {
+            Box::pin(async move { if at == 0 { b"piece".to_vec() } else { Vec::new() } })
+        }),
+    }
+}
+
+/// **A full member answers each version in its own** (`light-streaming`
+/// 4.2): an `OPEN` of version 4 is taken and answered `ROOTS` whole; one of
+/// version 5 is answered by name, and its `ASK` with a `PIECE`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_member_answers_each_version_in_its_own() {
+    let relay = TestRelay::start().await;
+    let network = Network::on(&relay);
+    let founder = ConvessoTransport::bind(&network.founder, network.state.clone()).await.unwrap();
+    founder.serve_roots(versioned());
+    tokio::time::timeout(PATIENCE, founder.online()).await.unwrap();
+    let (_raw_node, raw, mut events) = raw_member(&network, &relay).await;
+    let founder_key: [u8; 32] = founder.transport_key().as_bytes().try_into().unwrap();
+    let to = Address::parse(founder_key).unwrap();
+
+    for (id, version, roots) in [
+        (60, transport_wire::frame::PREVIOUS_VERSION, b"whole"),
+        (61, transport_wire::frame::VERSION, b"named"),
+    ] {
+        let open = Frame::Open { version, id, limits: Limits::LEAST, evidence: Vec::new() };
+        raw.send_message(to, open.encode()).await.unwrap();
+        let taken = frame_where(&mut events, |frame| {
+            matches!(frame, Frame::Accept { id: taken, .. } | Frame::Refuse { id: taken, .. } if *taken == id)
+        })
+        .await;
+        assert!(matches!(taken, Frame::Accept { .. }), "version {version} is taken: {taken:?}");
+        raw.send_message(to, Frame::Behind { id, root: [7; 32] }.encode()).await.unwrap();
+        let answered = frame_where(&mut events, |frame| matches!(frame, Frame::Roots { .. })).await;
+        assert_eq!(answered, Frame::Roots { id, roots: roots.to_vec() }, "version {version}");
+    }
+    raw.send_message(to, Frame::Ask { id: 61, stream: [8; 32], at: 0 }.encode()).await.unwrap();
+    let piece = frame_where(&mut events, |frame| matches!(frame, Frame::Piece { .. })).await;
+    assert_eq!(piece, Frame::Piece { id: 61, bytes: b"piece".to_vec() });
+}
+
+/// **A full member dialling a peer of version 4 dials again in its version**,
+/// and keeps the session in it: a network mixing the two keeps its sessions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_member_dials_a_peer_of_version_4_again_in_its_version() {
+    let relay = TestRelay::start().await;
+    let network = Network::on(&relay);
+    let founder = ConvessoTransport::bind(&network.founder, network.state.clone()).await.unwrap();
+    tokio::time::timeout(PATIENCE, founder.online()).await.unwrap();
+    let (_raw_node, raw, mut events) = raw_member(&network, &relay).await;
+    let joiner_key = network.joiner.transport_key().public_key();
+    let founder_key: [u8; 32] = founder.transport_key().as_bytes().try_into().unwrap();
+    let to = Address::parse(founder_key).unwrap();
+    // The relay knows the peer once it has spoken there.
+    let open = Frame::Open { version: 5, id: 70, limits: Limits::LEAST, evidence: Vec::new() };
+    raw.send_message(to, open.encode()).await.unwrap();
+    let _taken = frame_where(&mut events, |frame| matches!(frame, Frame::Accept { .. })).await;
+
+    let dialled = tokio::spawn(async move {
+        let session = founder.connect(&joiner_key).await;
+        (founder, session)
+    });
+    // Refused for its version, as a node of version 4 refuses it.
+    let Frame::Open { version, id, .. } =
+        frame_where(&mut events, |frame| matches!(frame, Frame::Open { .. })).await
+    else {
+        panic!("an open comes")
+    };
+    assert_eq!(version, transport_wire::frame::VERSION);
+    raw.send_message(to, Frame::Refuse { id, reason: Reason::Version }.encode()).await.unwrap();
+    let Frame::Open { version, id, .. } =
+        frame_where(&mut events, |frame| matches!(frame, Frame::Open { .. })).await
+    else {
+        panic!("dialled again")
+    };
+    assert_eq!(version, transport_wire::frame::PREVIOUS_VERSION, "in the version before");
+    let accept = Frame::Accept { id, limits: Limits::LEAST, evidence: Vec::new() };
+    raw.send_message(to, accept.encode()).await.unwrap();
+    let (_founder, session) = tokio::time::timeout(PATIENCE, dialled).await.unwrap().unwrap();
+    let session = session.expect("the session opens");
+    assert_eq!(session.version(), transport_wire::frame::PREVIOUS_VERSION);
 }

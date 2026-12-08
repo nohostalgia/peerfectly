@@ -44,10 +44,11 @@ impl Wire {
             .unwrap_or(Limits::LEAST)
     }
 
-    /// `peer` said it takes `limits`, in an `OPEN` or an `ACCEPT`.
-    pub fn heard(&self, peer: PeerId, limits: Limits) {
+    /// `peer` said it takes `limits`, in an `OPEN` or an `ACCEPT` of the
+    /// session protocol's `version`: read as that version reads an end.
+    pub fn heard(&self, peer: PeerId, limits: Limits, version: u8) {
         if let Ok(mut peers) = self.peers.lock() {
-            peers.entry(peer).or_default().limits = Some(limits.at_least_the_least());
+            peers.entry(peer).or_default().limits = Some(limits.as_read_in(version));
         }
     }
 

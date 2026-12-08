@@ -183,6 +183,7 @@ pub mod roster;
 pub mod sign;
 pub mod snapshot;
 pub mod state;
+pub mod stream;
 pub mod transfer;
 pub mod types;
 

@@ -1,6 +1,12 @@
 //! A light member: what it holds, what it learns, and what it forgets.
 
-#![allow(clippy::panic, clippy::unwrap_used, reason = "a test reports failure by panicking")]
+#![allow(
+    clippy::panic,
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    reason = "a test reports failure by panicking"
+)]
 
 mod support;
 
@@ -105,6 +111,49 @@ fn a_root_revoking_a_peer_makes_the_member_forget_it() {
     assert!(member.learn(&full.evidence_for(&device_id(3)).unwrap().to_bytes()).is_err());
 }
 
+/// A member is written in pieces none of which grows with what it holds: a
+/// board keeps itself so on its flash, never holding its bytes in one block
+/// (`light-streaming`, C3 run of 2026-12-05). Put back together they are its
+/// bytes.
+#[test]
+fn a_member_is_written_in_pieces_none_of_them_a_delta() {
+    let mut history = History::new();
+    history.genesis("g", 1);
+    let mut last = String::from("g");
+    for n in 2_u8..44 {
+        let name = format!("add{n}");
+        history.op(&name, 1, &[&last], OperationBody::AddDevice(device(n, "d", Role::Member)));
+        last = name;
+    }
+    let (full, _, first_body) = rooted(&history);
+    let first_state = full.state().unwrap();
+    let mut member = LightMember::new(
+        full.evidence_for(&device_id(2)).unwrap(),
+        first_state.params.clone(),
+        DEFAULT_BUDGET,
+    )
+    .unwrap();
+    for n in 4_u8..44 {
+        let name = format!("revoke{n}");
+        let body = OperationBody::RevokeDevice { device: device_id(n), reason: "gone".into() };
+        history.op(&name, 1, &[&last], body);
+        last = name;
+    }
+    let later = loaded(&history);
+    let (second, _) = root_of(&later, Some((&first_body, &first_state)));
+    assert_eq!(member.offer_root(&second).unwrap(), roster::light::RootOutcome::Adopted);
+
+    let mut pieces: Vec<Vec<u8>> = Vec::new();
+    member.write_pieces(&mut |piece| pieces.push(piece.to_vec()));
+    let entries = pieces.iter().filter(|piece| piece.len() == 2 + 32).count();
+    assert!(entries >= 40, "the delta held whole, a device a piece: {entries}");
+    let largest = pieces.iter().map(Vec::len).max().unwrap();
+    assert!(largest < 40 * 32, "the delta of forty is not one piece: {largest} bytes");
+    let bytes = member.to_bytes();
+    assert_eq!(pieces.concat(), bytes);
+    assert_eq!(LightMember::from_bytes(&bytes).unwrap(), member, "it reads back as it was");
+}
+
 #[test]
 fn a_member_named_in_a_delta_must_renew() {
     let mut history = history();
@@ -174,4 +223,170 @@ fn a_member_that_missed_roots_takes_the_chain_and_then_the_root() {
         member.current(),
         Some(roster::snapshot::RawSnapshot::decode(&third).unwrap().body().root)
     );
+}
+
+/// The bytes of `member` with its own part written as 0.7 wrote it: the
+/// evidence, the root's bytes in it. The view after it is as it is now.
+fn as_saved_by_0_7(member: &LightMember, evidence: &roster::membership::Evidence) -> Vec<u8> {
+    let bytes = member.to_bytes();
+    // map(6), "own", then the own part as a byte string.
+    let mut reader = roster::cbor::Reader::new(&bytes[1 + 4..]);
+    let own = reader.bytes(usize::MAX, "own").unwrap();
+    let after = &bytes[bytes.len() - reader.remaining()..];
+    assert!(!own.is_empty());
+    let mut writer = roster::cbor::Writer::new();
+    writer.bytes(&evidence.to_bytes());
+    let mut old = bytes[..1 + 4].to_vec();
+    old.extend_from_slice(&writer.finish());
+    old.extend_from_slice(after);
+    old
+}
+
+/// **A member saved by 0.7 reads back and keeps working** (`light-streaming`
+/// D5): the evidence it kept, the root's bytes in it, is read once, and kept
+/// from then on as the root's hash.
+#[test]
+fn a_member_saved_by_0_7_reads_back_and_is_kept_by_its_root_hash() {
+    let mut history = history();
+    let (full, _, first_body) = rooted(&history);
+    let first_state = full.state().unwrap();
+    let evidence = full.evidence_for(&device_id(2)).unwrap();
+    let member =
+        LightMember::new(evidence.clone(), first_state.params.clone(), DEFAULT_BUDGET).unwrap();
+    let old = as_saved_by_0_7(&member, &evidence);
+
+    let mut read = LightMember::from_bytes(&old).unwrap();
+    assert_eq!(read, member, "the same member");
+    assert_eq!(read.shown(), evidence.shown().unwrap().to_bytes(), "shown by the root's hash");
+    assert!(!read.needs_renewal());
+    let rewritten = read.to_bytes();
+    assert!(rewritten.len() < old.len(), "the root's bytes are gone");
+    assert_eq!(LightMember::from_bytes(&rewritten).unwrap(), read);
+
+    // And it goes on as any member.
+    history.op(
+        "rename",
+        1,
+        &["four"],
+        OperationBody::Rename { device: device_id(2), name: "renamed".into() },
+    );
+    let mut later = loaded(&history);
+    let (second, _) = root_of(&later, Some((&first_body, &first_state)));
+    read.offer_root(&second).unwrap();
+    assert!(read.needs_renewal());
+    assert!(later.offer_snapshot(&second).is_accepted());
+    read.renew_shown(later.evidence_for(&device_id(2)).unwrap().shown().unwrap()).unwrap();
+    assert!(!read.needs_renewal());
+}
+
+/// **A renewal taken as `Shown`**: the leaf, its proof and the root's hash,
+/// no root; another device's refused.
+#[test]
+fn a_renewal_is_taken_as_shown() {
+    let history = history();
+    let (full, _, _) = rooted(&history);
+    let mut member = LightMember::new(
+        full.evidence_for(&device_id(2)).unwrap(),
+        full.state().unwrap().params,
+        DEFAULT_BUDGET,
+    )
+    .unwrap();
+    let shown = full.evidence_for(&device_id(2)).unwrap().shown().unwrap();
+    member.renew_shown(shown.clone()).unwrap();
+    assert_eq!(member.shown(), shown.to_bytes());
+    let another = full.evidence_for(&device_id(3)).unwrap().shown().unwrap();
+    assert!(member.renew_shown(another).is_err(), "another device's");
+    assert_eq!(member.own_leaf().map(|leaf| leaf.record.id), Some(device_id(2)));
+    let keeping = member.keeping();
+    assert!(keeping.contains(&device_id(2)) && keeping.contains(&device_id(1)));
+}
+
+/// **A member read back holds itself to the budget it is given now.** A board
+/// provisioned to remember 64 roots, once given 8, forgets the oldest at once
+/// and keeps 8 from then on (`light-streaming` 7.1: a C3 with 58 roots
+/// remembered was left 24 KB of heap). A proof against a root forgotten is
+/// asked to be renewed, as a proof older than its memory always is.
+#[test]
+fn a_member_read_back_with_a_shorter_budget_forgets_the_oldest_roots() {
+    let mut history = history();
+    let (full, _, first_body) = rooted(&history);
+    let first_state = full.state().unwrap();
+    let mut member = LightMember::new(
+        full.evidence_for(&device_id(2)).unwrap(),
+        first_state.params.clone(),
+        DEFAULT_BUDGET,
+    )
+    .unwrap();
+    let peer = full.evidence_for(&device_id(3)).unwrap().to_bytes();
+
+    let mut previous = (first_body, first_state);
+    let mut parent = String::from("four");
+    for step in 0..12 {
+        let label = format!("r{step}");
+        let body = OperationBody::Rename { device: device_id(4), name: format!("n{step}") };
+        history.op(&label, 1, &[&parent], body);
+        let later = loaded(&history);
+        let state = later.state().unwrap();
+        let (bytes, body) = root_of(&later, Some((&previous.0, &previous.1)));
+        assert_eq!(member.offer_root(&bytes).unwrap(), roster::light::RootOutcome::Adopted);
+        previous = (body, state);
+        parent = label;
+    }
+    assert_eq!(member.remembered(), 13);
+    assert!(member.clone().learn(&peer).is_ok(), "the first root is still remembered");
+
+    let kept = LightMember::from_bytes(&member.to_bytes()).unwrap().with_budget(8);
+    assert_eq!(kept.remembered(), 8);
+    assert_eq!(kept.current(), member.current(), "the current root is kept");
+    assert!(
+        matches!(kept.clone().learn(&peer), Err(roster::error::Error::SnapshotUnverified)),
+        "a proof against a root forgotten is to be renewed, not believed"
+    );
+    let again = LightMember::from_bytes(&kept.to_bytes()).unwrap();
+    assert_eq!(again, kept, "it is kept with the budget it was given");
+}
+
+/// **A member keeps the peers it learned most recently, as many as it is
+/// told.** A board keeps 8: every peer costs it some 0.5 to 0.9 KB, and
+/// nothing else bounded them. The one learned least recently goes first; one
+/// learned again is the most recent; read back, they are in the same order.
+#[test]
+fn a_member_keeps_the_peers_learned_most_recently() {
+    let mut history = History::new();
+    history.genesis("g", 1);
+    let mut last = String::from("g");
+    for n in 2_u8..14 {
+        let name = format!("add{n}");
+        history.op(&name, 1, &[&last], OperationBody::AddDevice(device(n, "d", Role::Member)));
+        last = name;
+    }
+    let (full, _, _) = rooted(&history);
+    let mut member = LightMember::new(
+        full.evidence_for(&device_id(2)).unwrap(),
+        full.state().unwrap().params,
+        DEFAULT_BUDGET,
+    )
+    .unwrap()
+    .with_peers(8);
+    let learn = |member: &mut LightMember, n: u8| {
+        member.learn(&full.evidence_for(&device_id(n)).unwrap().to_bytes()).unwrap();
+    };
+    for n in 3_u8..13 {
+        learn(&mut member, n);
+    }
+    assert_eq!(member.peers(), 8);
+    let known = |member: &LightMember, n: u8| member.state().devices.contains_key(&device_id(n));
+    assert!(!known(&member, 3) && !known(&member, 4), "the two learned first are forgotten");
+    assert!((5..13).all(|n| known(&member, n)));
+
+    // Learned again, 5 is the most recent: 6 goes next.
+    learn(&mut member, 5);
+    learn(&mut member, 13);
+    assert!(known(&member, 5) && !known(&member, 6) && known(&member, 13));
+
+    let kept = LightMember::from_bytes(&member.to_bytes()).unwrap().with_peers(8);
+    assert_eq!(kept, member, "read back in the order learned");
+    let fewer = kept.with_peers(2);
+    assert_eq!(fewer.peers(), 2);
+    assert!(known(&fewer, 5) && known(&fewer, 13), "the two learned last are kept");
 }

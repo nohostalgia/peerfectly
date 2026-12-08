@@ -95,13 +95,31 @@ pub fn founder_body_over_heads(roster: &Roster) -> Result<Snapshot, String> {
         .as_ref()
         .map_or(state.params.founder, |(_, held)| held.params.founder)
         .signing_id();
-    roster::snapshot::Snapshot::over(
-        &state,
-        roster::snapshot::Covering { heads, depths },
-        author,
-        previous.as_ref().map(|(body, held)| (*body, held)),
-    )
+    let covering = roster::snapshot::Covering { heads, depths };
+    match &previous {
+        None => roster::snapshot::Snapshot::over(&state, covering, author, None),
+        Some((body, held)) => joining_siblings(roster, &state, &covering, author, (body, held)),
+    }
     .map_err(|cause| cause.to_string())
+}
+
+/// The root of `state` following `held` and the siblings `roster` holds: the
+/// valid roots lighter than `held` it does not follow, which a member that set
+/// one aside lets go only once a root naming it comes (`membership-roots`: the
+/// next published root that follows both branches joins them). A sibling the
+/// signer cannot be proved in, or whose state this node cannot derive, is left
+/// out ([`roster::snapshot::Snapshot::following_all`]).
+fn joining_siblings(
+    roster: &Roster,
+    state: &roster::state::RosterState,
+    covering: &roster::snapshot::Covering,
+    author: roster::id::KeyId,
+    held: (&Snapshot, &roster::state::RosterState),
+) -> roster::Result<Snapshot> {
+    let siblings = roster.siblings_with_states();
+    let siblings: Vec<(&Snapshot, &roster::state::RosterState)> =
+        siblings.iter().map(|(root, state)| (root.body(), state)).collect();
+    Snapshot::following_all(state, covering, author, held, &siblings)
 }
 
 /// The snapshot this node would sign, up to but not including its signature.
@@ -183,12 +201,12 @@ fn following(
             Some((held.body(), held_state))
         }
     };
-    roster::snapshot::Snapshot::over(
-        state,
-        roster::snapshot::Covering { heads, depths },
-        identity.attestation_key().public_key().key_id(),
-        previous,
-    )
+    let covering = roster::snapshot::Covering { heads, depths };
+    let author = identity.attestation_key().public_key().key_id();
+    match previous {
+        None => Snapshot::over(state, covering, author, None),
+        Some(held) => joining_siblings(roster, state, &covering, author, held),
+    }
     .map(Some)
     .map_err(|cause| cause.to_string())
 }
@@ -318,10 +336,7 @@ pub(crate) fn evidence_of(roster: &Roster, device: &roster::id::DeviceId) -> Vec
 /// What `device` shows without the root, as bytes: its leaf, its proof and the
 /// hash of the root `roster` holds. Empty where it holds no root.
 pub(crate) fn shown_of(roster: &Roster, device: &roster::id::DeviceId) -> Vec<u8> {
-    roster
-        .evidence_for(device)
-        .and_then(|evidence| evidence.shown().ok())
-        .map_or_else(Vec::new, |shown| shown.to_bytes())
+    roster.shown_for(device).map_or_else(Vec::new, |shown| shown.to_bytes())
 }
 
 /// What a board provisioned before its admission starts from, as `roster`
@@ -552,6 +567,86 @@ mod tests {
         let (roster, _founder) = founded();
         let member = NodeIdentity::generate().expect("generates");
         assert!(!owed(&roster, &member));
+    }
+
+    /// An addition by the founder's admin over the genesis alone: two of them
+    /// are concurrent, as two admins acting at once.
+    fn an_addition(founder: &NodeIdentity, roster: &Roster) -> Vec<u8> {
+        let device = NodeIdentity::generate().expect("generates");
+        let add = OperationCore::new(
+            2,
+            founder.signing_key().algorithm(),
+            OperationBody::AddDevice(device.device_spec("sensor", Role::Member, vec![]).unwrap()),
+            roster.heads(),
+            founder.signing_key().key_id(),
+            roster.state().expect("a network").network,
+        )
+        .expect("well-formed");
+        founder.sign_operation(&add).expect("signs")
+    }
+
+    /// **Where two roots were signed at once, the next follows both**: the
+    /// one held and its sibling, so a light member that set the sibling aside
+    /// sees it joined (`membership-roots`). The sibling is kept beside the
+    /// root held, and comes back after a restart.
+    #[test]
+    fn the_next_root_joins_the_sibling_and_the_sibling_outlives_a_restart() {
+        let (mut base, founder, genesis) = founded_with_bytes();
+        let first = sign_over_heads(&base, &founder).expect("signs");
+        assert!(base.offer_snapshot(&first).is_accepted());
+
+        // Two branches, each with its root following the first.
+        let branch = |roster: &mut Roster| {
+            let addition = an_addition(&founder, roster);
+            assert!(roster.offer_bytes(&addition).is_accepted());
+            let root = sign_over_heads(roster, &founder).expect("signs");
+            assert!(roster.offer_snapshot(&root).is_accepted());
+            (addition, root)
+        };
+        let mut one = on_the_wall_clock(std::slice::from_ref(&genesis));
+        assert!(one.offer_snapshot(&first).is_accepted());
+        let mut other = on_the_wall_clock(std::slice::from_ref(&genesis));
+        assert!(other.offer_snapshot(&first).is_accepted());
+        let (one_addition, one_root) = branch(&mut one);
+        let (other_addition, other_root) = branch(&mut other);
+
+        // A full member holding both branches holds one root, and the other
+        // as its sibling.
+        let operations = [genesis.clone(), one_addition, other_addition];
+        let mut both = on_the_wall_clock(&operations);
+        for root in [&first, &one_root, &other_root] {
+            let _ = both.offer_snapshot(root);
+        }
+        assert_eq!(both.siblings().count(), 1);
+
+        // Kept beside the root held, it comes back on a restart.
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let paths = crate::state::Paths::under(scratch.path());
+        paths.create().expect("creates");
+        let siblings: Vec<Vec<u8>> = both.siblings().map(|root| root.to_bytes()).collect();
+        crate::state::write_siblings(&paths, &siblings).expect("writes");
+        let held = both.snapshot().expect("a root").to_bytes();
+        let mut restarted = on_the_wall_clock(&operations);
+        assert!(restarted.restore_snapshot(&held, crate::state::wall_seconds()).is_accepted());
+        for sibling in crate::state::read_siblings(&paths) {
+            let _ = restarted.restore_snapshot(&sibling, crate::state::wall_seconds());
+        }
+        assert_eq!(
+            restarted.siblings().map(|root| root.body().root).collect::<Vec<_>>(),
+            both.siblings().map(|root| root.body().root).collect::<Vec<_>>(),
+        );
+
+        // The next root follows both, and once taken leaves nothing to join.
+        let joined = sign_over_heads(&restarted, &founder).expect("signs");
+        let body = roster::snapshot::RawSnapshot::decode(&joined).unwrap().body().clone();
+        let mut followed = vec![
+            roster::snapshot::RawSnapshot::decode(&one_root).unwrap().body().root,
+            roster::snapshot::RawSnapshot::decode(&other_root).unwrap().body().root,
+        ];
+        followed.sort_unstable();
+        assert_eq!(body.previous, followed);
+        assert!(restarted.offer_snapshot(&joined).is_accepted());
+        assert_eq!(restarted.siblings().count(), 0);
     }
 
     /// A root is signed with the attestation key, which asks nobody.
