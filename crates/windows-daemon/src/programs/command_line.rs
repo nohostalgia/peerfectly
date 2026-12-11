@@ -288,6 +288,10 @@ fn in_the_tray() -> std::process::ExitCode {
         }
     };
 
+    // So that an installer replacing this program can close it, and open it
+    // again once it is in place.
+    let _listening = pump::listen_for_closing();
+
     let offers = std::cell::RefCell::new(offers);
     let over = std::cell::Cell::new(false);
     let asked_at = std::cell::Cell::new(std::time::Instant::now());

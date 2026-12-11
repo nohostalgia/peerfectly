@@ -15,7 +15,8 @@
   program to register, and lets Windows stop and delete the entry on removal.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
-     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
 
   <Package Name="peerfectly"
            Manufacturer="peerfectly"
@@ -101,6 +102,17 @@
         <File Id="wintun_LICENSE.txt" Name="wintun-LICENSE.txt" Source="$(Stage)\wintun-LICENSE.txt" KeyPath="yes" />
       </Component>
     </ComponentGroup>
+
+    <!-- The tray, closed before its program is replaced or removed. Asked first,
+         through the window it keeps for being asked (platform/pump.rs), which
+         Windows' own prompt also uses, and which registers it to be opened again
+         once the upgrade is in. Ended after five seconds where it did not go,
+         in every session on the machine: it holds no state, so nothing is lost.
+         Where the prompt already closed it, there is nothing left to close; this
+         is for an install with no prompt, and for the trays of other people. -->
+    <util:CloseApplication Id="CloseTray" Target="peerfectly-tray.exe"
+                           CloseMessage="yes" ElevatedCloseMessage="yes"
+                           RebootPrompt="no" TerminateProcess="0" Timeout="5000" />
 
     <Feature Id="Main" Title="peerfectly" Level="1">
       <ComponentGroupRef Id="Programs" />

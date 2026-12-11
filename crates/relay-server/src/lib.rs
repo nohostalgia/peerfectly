@@ -168,14 +168,18 @@ pub async fn start(settings: &Settings) -> Result<Running, String> {
     let answer = answer_body(&key, port, relay.tls);
 
     let (chain, private) = certificate(&settings.data)?;
-    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|cause| cause.to_string())?
-    .with_no_client_auth()
-    .with_single_cert(chain, private)
-    .map_err(|cause| format!("the HTTPS certificate: {cause}"))?;
+    // *ring*'s TLS, without a C toolchain in the image. rustls deprecates it
+    // for having no post-quantum key exchange, which protects a secret against
+    // its later decryption: this answer is the relay's public key, read on first
+    // use and confirmed by a person, so there is none to protect.
+    #[expect(deprecated, reason = "no post-quantum key exchange: nothing secret is carried")]
+    let provider = rustls::crypto::ring::default_provider();
+    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|cause| cause.to_string())?
+        .with_no_client_auth()
+        .with_single_cert(chain, private)
+        .map_err(|cause| format!("the HTTPS certificate: {cause}"))?;
     let listener = TcpListener::bind(settings.key)
         .await
         .map_err(|cause| format!("binding {}: {cause}", settings.key))?;

@@ -825,3 +825,30 @@ fn an_older_attestation_is_passed_over_quietly() {
     assert!(older.is_clean(), "not a refusal: {:?}", older.refusals);
     assert!(older.forward.is_none(), "and not relayed");
 }
+
+/// **What a message brings and what it releases are kept parents first**:
+/// operations that waited on a parent are released by id, and one the message
+/// brought can rest on one of them. Kept as reported, a log placed a child
+/// before its parent (the PC's `prova`, 2026-12-08).
+#[test]
+fn operations_released_are_reported_parents_first() {
+    let mut fixture = Fixture::found();
+    fixture.extend(10);
+    let mut node = Syncer::new(fixture.roster_through(1));
+    let peer = DeviceId::from_bytes([0x22; 32]);
+
+    // Every operation but the first after the genesis, children first: each
+    // waits on its parent.
+    let waiting: Vec<Vec<u8>> =
+        (2..=10).rev().map(|index| fixture.operation(index).to_vec()).collect();
+    let held_back = node.receive(peer, &Message::Transfer(waiting).encode());
+    assert!(held_back.accepted.is_empty(), "nothing enters before its parent");
+
+    // The parent, and one more resting on the last of them.
+    fixture.extend(1);
+    let message = Message::Transfer(vec![fixture.operation(1).to_vec(), fixture.last().to_vec()]);
+    let reception = node.receive(peer, &message.encode());
+    let expected: Vec<Vec<u8>> = (1..=11).map(|index| fixture.operation(index).to_vec()).collect();
+    assert_eq!(reception.accepted, expected, "in the order the graph took them");
+    assert_eq!(reception.admitted.len(), expected.len());
+}

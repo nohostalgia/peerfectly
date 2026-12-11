@@ -56,6 +56,18 @@ fn the_docker_builds_use_the_pinned_rust() {
     }
 }
 
+/// cargo-deny's action runs in an image of its own, with an older Rust: it is
+/// told to install the pinned one, which `rust-toolchain.toml` makes cargo ask
+/// for there too.
+#[test]
+fn the_deny_action_installs_the_pinned_rust() {
+    let expected = format!("rust-version: \"{}\"", pinned());
+    assert!(
+        read(".github/workflows/ci.yml").lines().any(|line| line.trim() == expected),
+        "ci.yml's deny job does not say `{expected}`"
+    );
+}
+
 /// The pin is an exact release line, never a moving channel.
 #[test]
 fn the_pin_is_not_a_moving_channel() {

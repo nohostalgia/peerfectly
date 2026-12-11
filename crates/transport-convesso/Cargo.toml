@@ -42,7 +42,7 @@ rcgen = { version = "0.14", optional = true }
 # The fixture's relay socket on Windows, which otherwise ends at the first
 # datagram that could not be delivered.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Networking_WinSock"], optional = true }
+windows-sys = { workspace = true, features = ["Win32_Networking_WinSock", "Win32_System_IO"], optional = true }
 
 [dev-dependencies]
 proptest.workspace = true

@@ -307,7 +307,7 @@ pub fn weigh_ipv4_interface(interface: Interface) -> Result<()> {
         });
     }
 
-    row.UseAutomaticMetric = false;
+    row.UseAutomaticMetric = false.into();
     row.Metric = IPV4_INTERFACE_METRIC;
     // The call refuses an IPv4 row that carries a site prefix length.
     row.SitePrefixLength = 0;

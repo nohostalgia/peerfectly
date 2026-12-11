@@ -19521,6 +19521,53 @@ mod tests {
         assert!(after.devices.values().any(|record| record.name == name));
     }
 
+    /// **A log out of order rests on its base whole**: operations a sync
+    /// delivers at once are logged as they were accepted, a child before its
+    /// parent at times. Read in one pass, the log lost the child and all
+    /// beneath it, and a network whose checkpoint named them was refused at
+    /// the next start (the PC's `prova`, 2026-12-08).
+    #[tokio::test]
+    async fn a_compacted_log_out_of_order_rests_on_its_base_whole() {
+        const RENAMES: usize = 120;
+        let (service, _machine, _scratch) = unjoined().await;
+        found_one(&service).await;
+        let founder =
+            Arc::clone(service.node().await.expect("the fixture holds a network").identity());
+        let laptop = add_a_device(&service, &founder).await;
+        service.admit(&laptop).await.expect("admits");
+        let mut name = "laptop".to_owned();
+        for step in 0..RENAMES {
+            let next = format!("n{step}");
+            let outcome = service
+                .handle(Command::Rename {
+                    network: None,
+                    target: crate::control::Target::Name(name.clone()),
+                    name: next.clone(),
+                })
+                .await;
+            assert!(matches!(outcome, Outcome::Reported(_)), "rename {step}: {outcome:?}");
+            name = next;
+        }
+        let node = service.node().await.expect("the fixture holds a network");
+        let before = node.state().await.expect("derives");
+        let heads = node.heads().await;
+        drop(node);
+        let paths = service.home().paths_for(&Label::new("casa").expect("valid"));
+        assert!(paths.base_snapshot().exists(), "it compacted");
+        drop(service);
+
+        // Every child before its parent.
+        let log = crate::state::Log::at(paths.roster());
+        let mut logged = log.read().expect("reads");
+        assert!(logged.len() > 2, "a log above the base: {}", logged.len());
+        logged.reverse();
+        log.rewrite(&logged).expect("rewrites");
+
+        let roster = crate::node::replayed(&paths).expect("replays");
+        assert_eq!(roster.heads(), heads, "every operation above the base is back");
+        assert_eq!(roster.state().expect("derives").root(), before.root());
+    }
+
     /// Expelling the device these tests admit.
     fn revoking_laptop() -> Command {
         Command::Revoke {

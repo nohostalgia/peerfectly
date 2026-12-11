@@ -188,7 +188,7 @@ fn fetch(host: &str, port: u16) -> Result<Vec<u8>, Refusal> {
     socket.set_read_timeout(Some(ASKING_WITHIN)).map_err(|cause| cause.to_string())?;
     socket.set_write_timeout(Some(ASKING_WITHIN)).map_err(|cause| cause.to_string())?;
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(ring());
     let config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .map_err(|cause| cause.to_string())?
@@ -383,6 +383,15 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnything {
     }
 }
 
+/// *ring*'s TLS, without a C toolchain to build. rustls deprecates it for
+/// having no post-quantum key exchange, which protects a secret against its
+/// later decryption: what this TLS carries is a relay's public key, read on
+/// first use and confirmed by a person, so there is none to protect.
+#[expect(deprecated, reason = "no post-quantum key exchange: nothing secret is carried")]
+fn ring() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// A relay container for tests: a TLS server on the loopback that answers one
 /// request with `response`, a whole HTTP/1.1 response.
 #[cfg(test)]
@@ -391,14 +400,12 @@ pub(crate) fn answering_once(response: String) -> u16 {
         rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).expect("a certificate");
     let presented = issued.cert.der().to_vec();
     let key = rustls::pki_types::PrivatePkcs8KeyDer::from(issued.signing_key.serialize_der());
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("protocols supported by ring")
-    .with_no_client_auth()
-    .with_single_cert(vec![rustls::pki_types::CertificateDer::from(presented)], key.into())
-    .expect("a usable key pair");
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(ring()))
+        .with_safe_default_protocol_versions()
+        .expect("protocols supported by ring")
+        .with_no_client_auth()
+        .with_single_cert(vec![rustls::pki_types::CertificateDer::from(presented)], key.into())
+        .expect("a usable key pair");
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("binds");
     let port = listener.local_addr().expect("bound").port();
     std::thread::spawn(move || {

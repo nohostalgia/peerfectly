@@ -4947,20 +4947,63 @@ fn resting_on_base(
     if roster.rest_on(&snapshot, state, &head_bytes).is_err() {
         return Err(held);
     }
-    // In the log's order, which is the order they were admitted: an operation
-    // follows the base when every parent is a head or follows it.
+    Ok(following(heads, decoded))
+}
+
+/// The operations of `decoded` that follow `heads`: an operation follows when
+/// every parent is a head or follows them. Given parents first, whatever the
+/// order they came in.
+///
+/// Not the log's order alone: operations a sync delivers at once are logged as
+/// they were accepted, and a parent can come after its child there. Read in
+/// one pass such a log drops that child and every operation beneath it, and a
+/// network whose checkpoint names them is refused on the next start (the PC's
+/// `prova`, 2026-12-08).
+fn following(
+    heads: std::collections::BTreeSet<roster::id::OperationId>,
+    decoded: Vec<(Vec<u8>, roster::id::OperationId, Vec<roster::id::OperationId>)>,
+) -> Vec<Vec<u8>> {
+    use std::collections::{BTreeMap, VecDeque};
+
     let mut known = heads;
-    let mut after = Vec::new();
+    // Each operation waiting, by how many of its parents are still unknown;
+    // and which waiting operations each unknown parent holds back.
+    let mut waiting: BTreeMap<roster::id::OperationId, (Vec<u8>, usize)> = BTreeMap::new();
+    let mut held_back: BTreeMap<roster::id::OperationId, Vec<roster::id::OperationId>> =
+        BTreeMap::new();
+    let mut ready = VecDeque::new();
     for (bytes, id, parents) in decoded {
-        if known.contains(&id) {
+        if known.contains(&id) || waiting.contains_key(&id) {
             continue;
         }
-        if parents.iter().all(|parent| known.contains(parent)) {
-            known.insert(id);
-            after.push(bytes);
+        let mut parents = parents;
+        parents.sort_unstable();
+        parents.dedup();
+        let unknown: Vec<_> =
+            parents.into_iter().filter(|parent| !known.contains(parent)).collect();
+        if unknown.is_empty() {
+            ready.push_back(id);
+        }
+        for parent in &unknown {
+            held_back.entry(*parent).or_default().push(id);
+        }
+        waiting.insert(id, (bytes, unknown.len()));
+    }
+    let mut after = Vec::new();
+    while let Some(id) = ready.pop_front() {
+        let Some((bytes, _)) = waiting.remove(&id) else { continue };
+        known.insert(id);
+        after.push(bytes);
+        for child in held_back.remove(&id).unwrap_or_default() {
+            if let Some((_, unknown)) = waiting.get_mut(&child) {
+                *unknown = unknown.saturating_sub(1);
+                if *unknown == 0 {
+                    ready.push_back(child);
+                }
+            }
         }
     }
-    Ok(after)
+    after
 }
 
 #[cfg(test)]
