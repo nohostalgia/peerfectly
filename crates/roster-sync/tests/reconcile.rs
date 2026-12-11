@@ -204,6 +204,22 @@ fn an_older_snapshot_is_lighter_and_kept_out() {
         before,
         "the held snapshot is unchanged"
     );
+    assert!(outcome.snapshot.is_none(), "and nothing to keep in its place");
+}
+
+/// The root held, sent again, is not handed back to be kept: a store keeps
+/// the root its roster holds, never one merely received.
+#[test]
+fn the_root_held_sent_again_is_not_kept_again() {
+    let mut fixture = Fixture::found();
+    fixture.extend(12);
+    let mut node = fixture.syncer_with_snapshot(4);
+    let held = node.roster().snapshot().unwrap().to_bytes();
+
+    let (peer, _) = ids();
+    let outcome = node.receive(peer, &Message::Snapshot(held).encode());
+    assert!(outcome.is_clean());
+    assert!(outcome.snapshot.is_none() && outcome.forward.is_none());
 }
 
 #[test]
@@ -792,4 +808,47 @@ fn a_refused_attestation_is_not_relayed() {
         node.receive(peer, &Message::Attestation(fixture.attestation_by(&member, 1)).encode());
     assert!(!outcome.is_clean(), "a member's attestation is refused");
     assert!(outcome.forward.is_none(), "and not relayed");
+}
+
+/// One older than the one held is what a peer behind still carries — a device
+/// just joined holds the one its join gave it — and is neither relayed nor
+/// told as a refusal: it read as a fault on every admin a newcomer met.
+#[test]
+fn an_older_attestation_is_passed_over_quietly() {
+    let mut fixture = Fixture::found();
+    fixture.extend(2);
+    let mut node = fixture.syncer();
+    let (peer, _) = ids();
+
+    let _newer = node.receive(peer, &Message::Attestation(fixture.attestation(2)).encode());
+    let older = node.receive(peer, &Message::Attestation(fixture.attestation(1)).encode());
+    assert!(older.is_clean(), "not a refusal: {:?}", older.refusals);
+    assert!(older.forward.is_none(), "and not relayed");
+}
+
+/// **What a message brings and what it releases are kept parents first**:
+/// operations that waited on a parent are released by id, and one the message
+/// brought can rest on one of them. Kept as reported, a log placed a child
+/// before its parent (the PC's `prova`, 2026-12-08).
+#[test]
+fn operations_released_are_reported_parents_first() {
+    let mut fixture = Fixture::found();
+    fixture.extend(10);
+    let mut node = Syncer::new(fixture.roster_through(1));
+    let peer = DeviceId::from_bytes([0x22; 32]);
+
+    // Every operation but the first after the genesis, children first: each
+    // waits on its parent.
+    let waiting: Vec<Vec<u8>> =
+        (2..=10).rev().map(|index| fixture.operation(index).to_vec()).collect();
+    let held_back = node.receive(peer, &Message::Transfer(waiting).encode());
+    assert!(held_back.accepted.is_empty(), "nothing enters before its parent");
+
+    // The parent, and one more resting on the last of them.
+    fixture.extend(1);
+    let message = Message::Transfer(vec![fixture.operation(1).to_vec(), fixture.last().to_vec()]);
+    let reception = node.receive(peer, &message.encode());
+    let expected: Vec<Vec<u8>> = (1..=11).map(|index| fixture.operation(index).to_vec()).collect();
+    assert_eq!(reception.accepted, expected, "in the order the graph took them");
+    assert_eq!(reception.admitted.len(), expected.len());
 }

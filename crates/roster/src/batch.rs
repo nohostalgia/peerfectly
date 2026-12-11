@@ -29,7 +29,12 @@ use crate::merkle::Hash;
 
 /// Canonical key order of a batch header.
 pub const BATCH_HEADER_SCHEMA: &[&str] =
-    &["mode", "count", "label", "groups", "layout", "pieces", "entries", "offsets"];
+    &["mode", "count", "label", "groups", "layout", "pieces", "entries", "offsets", "capabilities"];
+
+/// The keys of a batch header that may be absent: the capabilities, written
+/// only where a lot declares any, so a header without them is the bytes it
+/// always was.
+pub const BATCH_HEADER_OPTIONAL: &[&str] = &["capabilities"];
 
 /// The consecutive IPv4 offsets a batch gives its entries theirs from.
 ///
@@ -137,6 +142,9 @@ pub struct BatchHeader {
     pub offsets: Option<OffsetRun>,
     /// A line a person reads: which lot this is.
     pub label: String,
+    /// The capabilities every entry declares, sorted: a lot of boards' room
+    /// for policy leaves (`policy_room`, `access-control` D16).
+    pub capabilities: Vec<crate::types::Capability>,
 }
 
 impl BatchHeader {
@@ -180,7 +188,37 @@ impl BatchHeader {
         if offsets.is_some_and(|run| u64::from(run.count) > count) {
             return Err(Error::InvalidValue("ipv4 offset run longer than the batch"));
         }
-        Ok(Self { count, entries, pieces, layout, mode, groups, offsets, label })
+        Ok(Self {
+            count,
+            entries,
+            pieces,
+            layout,
+            mode,
+            groups,
+            offsets,
+            label,
+            capabilities: Vec::new(),
+        })
+    }
+
+    /// The same header, every entry declaring `capabilities`.
+    ///
+    /// # Errors
+    ///
+    /// When they are more than a device declares, or repeated.
+    pub fn with_capabilities(
+        mut self,
+        mut capabilities: Vec<crate::types::Capability>,
+    ) -> Result<Self> {
+        if capabilities.len() > limits::MAX_CAPABILITIES {
+            return Err(Error::LimitExceeded("capability count"));
+        }
+        capabilities.sort();
+        if capabilities.windows(2).any(|pair| matches!(pair, [first, second] if first == second)) {
+            return Err(Error::InvalidValue("repeated capability"));
+        }
+        self.capabilities = capabilities;
+        Ok(self)
     }
 
     /// Builds the header for a set of entries, committing to them and to the
@@ -212,7 +250,7 @@ impl BatchHeader {
 
     /// Writes the header.
     pub(crate) fn encode(&self, writer: &mut Writer) {
-        writer.map(8);
+        writer.map(if self.capabilities.is_empty() { 8 } else { 9 });
         writer.key("mode").str(self.mode.as_str());
         writer.key("count").u64(self.count);
         writer.key("label").str(&self.label);
@@ -226,11 +264,17 @@ impl BatchHeader {
         writer
             .key("offsets")
             .bytes(self.offsets.map_or_else(Vec::new, |run| run.to_bytes().to_vec()).as_slice());
+        if !self.capabilities.is_empty() {
+            writer.key("capabilities").array(self.capabilities.len() as u64);
+            for capability in &self.capabilities {
+                writer.str(capability.as_str());
+            }
+        }
     }
 
     /// Reads a header, refusing anything not in canonical form.
     pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self> {
-        let mut map = reader.map(BATCH_HEADER_SCHEMA)?;
+        let mut map = reader.map_with_optional(BATCH_HEADER_SCHEMA, BATCH_HEADER_OPTIONAL)?;
         let mode = Mode::parse(map.key("mode")?.str(limits::MAX_MAP_KEY_LEN, "mode")?)?;
         let count = map.key("count")?.u64()?;
         let label =
@@ -250,11 +294,28 @@ impl BatchHeader {
             [] => None,
             bytes => Some(OffsetRun::from_bytes(bytes)?),
         };
+        let mut capabilities = Vec::new();
+        if let Some(reader) = map.optional_key("capabilities")? {
+            let count = reader.array(limits::MAX_CAPABILITIES, "capability count")?;
+            // Present only where some are declared.
+            if count == 0 {
+                return Err(Error::NonCanonical);
+            }
+            for _ in 0..count {
+                let text = reader.str(limits::MAX_CAPABILITY_LEN, "capability length")?;
+                capabilities.push(crate::types::Capability::new(text)?);
+            }
+        }
         map.finish()?;
-        if groups.windows(2).any(|pair| matches!(pair, [first, second] if first >= second)) {
+        if groups.windows(2).any(|pair| matches!(pair, [first, second] if first >= second))
+            || capabilities
+                .windows(2)
+                .any(|pair| matches!(pair, [first, second] if first >= second))
+        {
             return Err(Error::NonCanonical);
         }
-        Self::new(Commitment { count, entries, pieces, layout }, mode, groups, offsets, label)
+        Self::new(Commitment { count, entries, pieces, layout }, mode, groups, offsets, label)?
+            .with_capabilities(capabilities)
     }
 }
 
@@ -330,12 +391,12 @@ impl BatchEntry {
 
     /// The device this entry admits, for an entry already found to keep the
     /// rules: what [`Self::spec`] gives, without checking them again.
-    pub(crate) fn admitted_spec(&self) -> crate::types::DeviceSpec {
+    pub(crate) fn admitted_spec(&self, header: &BatchHeader) -> crate::types::DeviceSpec {
         crate::types::DeviceSpec {
             keys: self.keys.clone(),
             name: self.name.clone(),
             role: crate::types::Role::Member,
-            capabilities: Vec::new(),
+            capabilities: header.capabilities.clone(),
         }
     }
 
@@ -679,6 +740,32 @@ mod tests {
         plain.offsets = None;
         plain.groups.clear();
         assert_eq!(round_trip(&plain).unwrap(), plain);
+    }
+
+    /// A lot's capabilities, its boards' room among them (`access-control`
+    /// D16): written only where it declares some, so a header without them
+    /// is the bytes it always was.
+    #[test]
+    fn a_header_carries_its_lots_capabilities_only_where_it_declares_some() {
+        let room = crate::policy::room_capability(32_768).unwrap();
+        let declaring = header().with_capabilities(alloc::vec![room.clone()]).unwrap();
+        assert_eq!(round_trip(&declaring).unwrap(), declaring);
+        let mut writer = Writer::new();
+        header().encode(&mut writer);
+        let plain = writer.finish();
+        assert_eq!(plain.first(), Some(&0xa8), "eight keys, as before");
+        let mut writer = Writer::new();
+        declaring.encode(&mut writer);
+        assert_ne!(writer.finish(), plain);
+        assert!(header().with_capabilities(alloc::vec![room.clone(), room]).is_err(), "repeated");
+        let entry = BatchEntry {
+            keys: alloc::vec![],
+            name: "c3".into(),
+            serial: alloc::vec![],
+            ipv4: None,
+        };
+        assert_eq!(entry.admitted_spec(&declaring).capabilities, declaring.capabilities);
+        assert!(entry.admitted_spec(&header()).capabilities.is_empty());
     }
 
     #[test]

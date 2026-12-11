@@ -23,7 +23,7 @@ use crate::error::{Error, Result};
 use crate::id::DeviceId;
 use crate::limits;
 use crate::merkle::Hash;
-use crate::types::DeviceRecord;
+use crate::types::{DeviceRecord, Role};
 
 /// The context a device's position in the state tree is derived under.
 const POSITION_CONTEXT: &str = "peerfectly membership position v1";
@@ -67,13 +67,29 @@ impl Mode {
     }
 }
 
-/// An access group's name, such as `sensori` or `controller`.
+/// An access group's name: a plain name such as `cucina`, or `key:value` such
+/// as `role:sensore` or `site:milano`.
 ///
-/// Lowercase ASCII letters, digits, `-` and `_`, from one to
-/// [`limits::MAX_GROUP_LEN`] bytes. One spelling per group, so that a policy
-/// rule and a device naming the same group always agree.
+/// Lowercase ASCII letters, digits, `-` and `_`, with at most one `:` between a
+/// key and a value that are both non-empty, from one to
+/// [`limits::MAX_GROUP_LEN`] bytes in all. One spelling per group, so that a
+/// policy entry and a device naming the same group always agree.
+///
+/// The key is what a policy entry's `same` compares: two devices share `site`
+/// when both carry a `site:` group with the same value. A device carries at
+/// most one group per key. The key `user` is reserved for the person a device
+/// belongs to; in this version it is matched like any other.
+///
+/// The group `admin` ([`ADMIN_GROUP`]) is every admin's, by its role: no act
+/// gives it, and a device is judged by it while it is an admin
+/// ([`judged_groups`]). `*` ([`Group::everyone`]) names a policy leaf's
+/// destination only, every device, and is never a device's group.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Group(String);
+
+/// The group every admin carries by its role, and no other device: nobody
+/// gives it or takes it, a promotion and a demotion do (`access-control`).
+pub const ADMIN_GROUP: &str = "admin";
 
 impl Group {
     /// Builds a group name, refusing anything outside the allowed spelling.
@@ -88,10 +104,56 @@ impl Group {
         let allowed = |byte: u8| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
         };
-        if !text.bytes().all(allowed) {
+        let mut parts = text.split(':');
+        let spelled = match (parts.next(), parts.next(), parts.next()) {
+            (Some(name), None, None) => !name.is_empty() && name.bytes().all(allowed),
+            (Some(key), Some(value), None) => {
+                !key.is_empty()
+                    && !value.is_empty()
+                    && key.bytes().all(allowed)
+                    && value.bytes().all(allowed)
+            }
+            _ => false,
+        };
+        if !spelled {
             return Err(Error::InvalidValue("group name"));
         }
         Ok(Self(text))
+    }
+
+    /// The group every admin carries by its role ([`ADMIN_GROUP`]).
+    #[must_use]
+    pub fn admins() -> Self {
+        Self(String::from(ADMIN_GROUP))
+    }
+
+    /// `*` as a policy leaf's destination: every device. Never a device's
+    /// group: [`Group::new`] refuses it.
+    #[must_use]
+    pub fn everyone() -> Self {
+        Self(String::from(crate::policy::EVERYONE))
+    }
+
+    /// Reads a policy leaf's destination: a group's name, or `*`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Group::new`], for anything but `*`.
+    pub fn destination(text: impl Into<String>) -> Result<Self> {
+        let text = text.into();
+        if text == crate::policy::EVERYONE { Ok(Self(text)) } else { Self::new(text) }
+    }
+
+    /// Whether this is `*`, every device.
+    #[must_use]
+    pub fn is_everyone(&self) -> bool {
+        self.0 == crate::policy::EVERYONE
+    }
+
+    /// Whether this is the admins' group.
+    #[must_use]
+    pub fn is_admins(&self) -> bool {
+        self.0 == ADMIN_GROUP
     }
 
     /// The group's name.
@@ -99,6 +161,51 @@ impl Group {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The key of a `key:value` group; `None` for a plain name.
+    #[must_use]
+    pub fn key(&self) -> Option<&str> {
+        self.0.split_once(':').map(|(key, _)| key)
+    }
+
+    /// The value of a `key:value` group; `None` for a plain name.
+    #[must_use]
+    pub fn value(&self) -> Option<&str> {
+        self.0.split_once(':').map(|(_, value)| value)
+    }
+}
+
+/// The groups a device is judged by under an access policy: those `given` it,
+/// without `admin` should they name it, and `admin` while its `role` is an
+/// admin's. Sorted.
+///
+/// `admin` is read from the role, never from the groups an act wrote: no act
+/// of this version writes it, and one that did would not make a device an
+/// admin's peer.
+#[must_use]
+pub fn judged_groups(given: &[Group], role: Role) -> Vec<Group> {
+    let mut groups: Vec<Group> = given.iter().filter(|group| !group.is_admins()).cloned().collect();
+    if role == Role::Admin {
+        groups.push(Group::admins());
+        groups.sort();
+    }
+    groups
+}
+
+/// The value `groups` carry for `key`, if one of them is `key:value`.
+#[must_use]
+pub fn value_of<'a>(groups: &'a [Group], key: &str) -> Option<&'a str> {
+    groups.iter().find(|group| group.key() == Some(key)).and_then(Group::value)
+}
+
+/// Checks a set of groups, sorted and without repeats: at most one per key.
+fn one_per_key(groups: &[Group]) -> Result<()> {
+    let mut keys: Vec<&str> = groups.iter().filter_map(Group::key).collect();
+    keys.sort_unstable();
+    if keys.windows(2).any(|pair| matches!(pair, [first, second] if first == second)) {
+        return Err(Error::InvalidValue("two groups with one key"));
+    }
+    Ok(())
 }
 
 /// A device's IPv4 offset in its network's block, big-endian: its address is
@@ -131,7 +238,9 @@ pub struct DeviceSettings {
 }
 
 impl DeviceSettings {
-    /// Builds settings, sorting the groups and refusing repeats and excess.
+    /// Builds settings, sorting the groups and refusing repeats, two groups
+    /// with one key, the group `admin`, which follows the role, and excess —
+    /// for a light member, more than [`limits::MAX_GROUPS_PER_LIGHT`].
     pub fn new(
         mode: Mode,
         mut groups: Vec<Group>,
@@ -145,7 +254,32 @@ impl DeviceSettings {
         if groups.windows(2).any(|pair| matches!(pair, [first, second] if first == second)) {
             return Err(Error::InvalidValue("repeated group"));
         }
-        Ok(Self { mode, groups, ipv4, relay })
+        if groups.iter().any(Group::is_admins) {
+            return Err(Error::InvalidValue("group admin, which follows the role"));
+        }
+        one_per_key(&groups)?;
+        let settings = Self { mode, groups, ipv4, relay };
+        settings.fits_its_mode()?;
+        Ok(settings)
+    }
+
+    /// Whether the groups fit the mode: a light member carries at most
+    /// [`limits::MAX_GROUPS_PER_LIGHT`].
+    ///
+    /// Judged where settings are made or changed by a person's act, not where
+    /// they are read: two admins at once, one making a device light and one
+    /// giving it groups, can together derive a light member with more, and that
+    /// leaf must still read. Its budget then decides what it allows
+    /// (`access-control`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::LimitExceeded`] for a light member over the bound.
+    pub fn fits_its_mode(&self) -> Result<()> {
+        if self.mode == Mode::Light && self.groups.len() > limits::MAX_GROUPS_PER_LIGHT {
+            return Err(Error::LimitExceeded("groups of a light member"));
+        }
+        Ok(())
     }
 
     /// These settings with a change applied: each field the change sets is
@@ -207,6 +341,7 @@ impl DeviceSettings {
         if groups.windows(2).any(|pair| matches!(pair, [first, second] if first >= second)) {
             return Err(Error::NonCanonical);
         }
+        one_per_key(&groups)?;
         Ok(Self { mode, groups, ipv4, relay })
     }
 }
@@ -351,6 +486,7 @@ impl SettingsChange {
                 {
                     return Err(Error::NonCanonical);
                 }
+                one_per_key(&groups)?;
                 Some(groups)
             }
         };
@@ -383,6 +519,13 @@ impl core::ops::Deref for DeviceLeaf {
 }
 
 impl DeviceLeaf {
+    /// The groups the device is judged by under an access policy
+    /// ([`judged_groups`]): its own, and `admin` while it is an admin.
+    #[must_use]
+    pub fn judged_groups(&self) -> Vec<Group> {
+        judged_groups(&self.settings.groups, self.record.role)
+    }
+
     /// Where the device's leaf sits in the state tree.
     #[must_use]
     pub fn position(device: &DeviceId) -> Hash {
@@ -521,6 +664,64 @@ mod tests {
         assert_eq!(Group::new(""), Err(Error::InvalidValue("group name")));
         assert_eq!(Group::new("a b"), Err(Error::InvalidValue("group name")));
         assert_eq!(Group::new("x".repeat(33)), Err(Error::LimitExceeded("group name length")));
+    }
+
+    #[test]
+    fn a_group_may_carry_a_key() {
+        let keyed = Group::new("site:milano").unwrap();
+        assert_eq!((keyed.key(), keyed.value()), (Some("site"), Some("milano")));
+        let plain = Group::new("cucina").unwrap();
+        assert_eq!((plain.key(), plain.value()), (None, None));
+        for refused in ["site:", ":milano", "a:b:c", "Site:milano", "site:mi lano", ":"] {
+            assert_eq!(Group::new(refused), Err(Error::InvalidValue("group name")), "{refused}");
+        }
+        assert_eq!(value_of(&groups(&["role:sensore", "site:roma"]), "site"), Some("roma"));
+        assert_eq!(value_of(&groups(&["cucina"]), "site"), None);
+    }
+
+    #[test]
+    fn two_values_for_one_key_are_refused() {
+        assert_eq!(
+            DeviceSettings::new(Mode::Full, groups(&["site:milano", "site:roma"]), None, None),
+            Err(Error::InvalidValue("two groups with one key"))
+        );
+        assert!(
+            DeviceSettings::new(Mode::Full, groups(&["site:milano", "role:x", "y"]), None, None)
+                .is_ok()
+        );
+        let mut writer = Writer::new();
+        writer.map(4);
+        writer.key("ipv4").bytes(&[]);
+        writer.key("mode").str("full");
+        writer.key("relay").bytes(&[]);
+        writer.key("groups").array(2);
+        writer.str("site:milano").str("site:roma");
+        let bytes = writer.finish();
+        let mut reader = Reader::new(&bytes);
+        assert_eq!(
+            DeviceSettings::decode(&mut reader),
+            Err(Error::InvalidValue("two groups with one key"))
+        );
+    }
+
+    #[test]
+    fn a_light_member_carries_at_most_four_groups() {
+        let five = groups(&["a", "b", "c", "d", "e"]);
+        assert_eq!(
+            DeviceSettings::new(Mode::Light, five.clone(), None, None),
+            Err(Error::LimitExceeded("groups of a light member"))
+        );
+        assert!(DeviceSettings::new(Mode::Full, five.clone(), None, None).is_ok());
+        assert!(
+            DeviceSettings::new(Mode::Light, groups(&["a", "b", "c", "d"]), None, None).is_ok()
+        );
+        // Derived by two admins at once, a light member with five still reads.
+        let derived = DeviceSettings::new(Mode::Full, five, None, None)
+            .unwrap()
+            .changed_by(&SettingsChange { mode: Some(Mode::Light), ..SettingsChange::default() });
+        assert!(derived.fits_its_mode().is_err());
+        let leaf = leaf(derived);
+        assert_eq!(DeviceLeaf::from_bytes(&leaf.to_bytes()).unwrap(), leaf);
     }
 
     #[test]

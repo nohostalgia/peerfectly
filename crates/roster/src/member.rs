@@ -1,9 +1,10 @@
 //! A light member: what a device holding no roster keeps, and how it keeps it.
 //!
 //! It holds:
-//! - its own evidence — its leaf, the proof of it, and the root they rest on —
-//!   or, a board provisioned before it was admitted, the public keys it made
-//!   and nothing more, until a full member gives it its proof
+//! - its own leaf, the proof of it, and the hash of the root they rest on —
+//!   never that root's bytes, which a board could not hold (`light-streaming`
+//!   D5) — or, a board provisioned before it was admitted, the public keys it
+//!   made and nothing more, until a full member gives it its proof
 //!   ([`LightMember::awaiting`]);
 //! - its view of the network's roots ([`LightView`]): the current one, the
 //!   chain before it it can remember, and the invalidations not yet joined;
@@ -23,18 +24,18 @@
 //!
 //! Uses `core` and `alloc` only, so it runs on a microcontroller.
 
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use crate::cbor::{Reader, Writer};
+use crate::cbor::{Reader, Writer, piece};
 use crate::error::{Error, Result};
 use crate::id::{DeviceId, NetworkId};
 use crate::leaf::{DeviceLeaf, Mode};
 use crate::light::{LightView, ProofVerdict, RootOutcome};
-use crate::membership::{Evidence, MembershipProof};
+use crate::membership::{Evidence, MembershipProof, Shown};
 use crate::merkle::Hash;
 use crate::snapshot::{RawSnapshot, Snapshot};
 use crate::state::RosterState;
+use crate::stream::{ReadRoot, RootReader, StreamId};
 use crate::types::{KeyEntry, KeyPurpose, NetworkParams};
 
 /// Canonical key order of a light member.
@@ -50,6 +51,11 @@ pub const AWAITING_SCHEMA: &[&str] = &["keys"];
 /// How many roots a light member remembers unless told otherwise.
 pub const DEFAULT_BUDGET: usize = 64;
 
+/// How many peers a light member keeps unless told otherwise
+/// ([`LightMember::with_peers`]): past it, the one learned least recently is
+/// forgotten.
+pub const DEFAULT_PEERS: usize = 64;
+
 /// A peer a light member checked: its leaf, and the proof it was shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Known {
@@ -63,8 +69,9 @@ struct Known {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant, reason = "one per light member, nearly always admitted")]
 enum Own {
-    /// Admitted: the evidence its admission, or its last renewal, gave it.
-    Admitted(Evidence),
+    /// Admitted: its leaf and proof, and the hash of the root they rest on, as
+    /// its admission or its last renewal gave them.
+    Admitted(Shown),
     /// Provisioned and not yet admitted: the public keys it made, which its
     /// leaf must name once it is, and the device they make.
     Awaiting { device: DeviceId, keys: Vec<KeyEntry> },
@@ -77,10 +84,19 @@ pub struct LightMember {
     own: Own,
     view: LightView,
     params: NetworkParams,
-    peers: BTreeMap<DeviceId, Known>,
+    /// The peers it checked, the one learned least recently first: full
+    /// members a footing named, and devices it looked up. A peer that opens a
+    /// session shows its own proof and is not kept here.
+    peers: Vec<Known>,
+    /// How many peers it keeps; not kept with it: one read back takes
+    /// [`DEFAULT_PEERS`].
+    most_peers: usize,
     /// The admin that signed the latest root this member took: a full member,
     /// and the one it reaches first where it knows no anchor.
     contact: DeviceLeaf,
+    /// What became of the leaves of its own groups, last it tried; in memory
+    /// only. The leaves themselves are in its store (`policy::held`).
+    policy: Option<crate::policy::Taken>,
 }
 
 /// The signed root behind `bytes`, its signature checked against the key its
@@ -94,6 +110,13 @@ fn signed_root(bytes: &[u8]) -> Result<Snapshot> {
 fn signed_raw(raw: &RawSnapshot) -> Result<Snapshot> {
     let key = raw.body().named_key()?;
     Ok(raw.verify(&key)?.body().clone())
+}
+
+/// A root verified whole, as a reader would have read it: its delta whole.
+fn whole(root: Snapshot, bytes: &[u8]) -> ReadRoot {
+    let stream = RawSnapshot::decode(bytes)
+        .map_or([0; 32], |raw| crate::stream::stream_id(&raw.body().network, raw.body_bytes()));
+    ReadRoot { root, covered: None, stream }
 }
 
 /// The admin a member starts out calling: the signer of the root it starts
@@ -112,17 +135,38 @@ impl LightMember {
     /// When the root does not verify under its signer's key, or the proof does
     /// not lead to it.
     pub fn new(own: Evidence, params: NetworkParams, budget: usize) -> Result<Self> {
-        let root = signed_root(&own.root)?;
-        if !own.proof.verifies(&root.root, &root.network, &own.leaf) {
+        let read = whole(signed_root(&own.root)?, &own.root);
+        let own = Shown { leaf: own.leaf, proof: own.proof, against: read.root.root };
+        Self::starting(own, &read, params, budget)
+    }
+
+    /// A member starting from its leaf and proof and the root they rest on,
+    /// read in pieces (`crate::stream`): what a board is given over its cable.
+    /// The root is trusted by how it arrived, its signature checked as it was
+    /// read.
+    ///
+    /// # Errors
+    ///
+    /// When the proof is not against that root, or does not lead to it.
+    pub fn starting(
+        own: Shown,
+        read: &ReadRoot,
+        params: NetworkParams,
+        budget: usize,
+    ) -> Result<Self> {
+        let root = &read.root;
+        if own.against != root.root || !own.proof.verifies(&root.root, &root.network, &own.leaf) {
             return Err(Error::SignatureInvalid);
         }
         Ok(Self {
             network: root.network,
-            view: LightView::starting_from(&root, budget),
-            contact: first_contact(&root)?,
+            view: LightView::starting_from_read(read, budget),
+            contact: first_contact(root)?,
             own: Own::Admitted(own),
             params,
-            peers: BTreeMap::new(),
+            peers: Vec::new(),
+            most_peers: DEFAULT_PEERS,
+            policy: None,
         })
     }
 
@@ -146,24 +190,93 @@ impl LightMember {
         params: NetworkParams,
         budget: usize,
     ) -> Result<Self> {
+        let read = whole(signed_root(root)?, root);
+        Self::awaiting_read(keys, &read, devices_root, params, budget)
+    }
+
+    /// [`Self::awaiting`], from a root read in pieces: what a board is given
+    /// over its cable before it is admitted.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::awaiting`].
+    pub fn awaiting_read(
+        keys: Vec<KeyEntry>,
+        read: &ReadRoot,
+        devices_root: &Hash,
+        params: NetworkParams,
+        budget: usize,
+    ) -> Result<Self> {
         let signing = keys
             .iter()
             .find(|entry| entry.purpose == KeyPurpose::Signing)
             .ok_or(Error::MissingSigningKey)?;
         let device = DeviceId::of_signing_key(&signing.value);
-        let root = signed_root(root)?;
+        let root = &read.root;
         let made = RosterState::root_of(&root.network, devices_root, &params.tree().root());
         if made != root.root {
             return Err(Error::SnapshotStateMismatch);
         }
         Ok(Self {
             network: root.network,
-            view: LightView::starting_from(&root, budget),
-            contact: first_contact(&root)?,
+            view: LightView::starting_from_read(read, budget),
+            contact: first_contact(root)?,
             own: Own::Awaiting { device, keys },
             params,
-            peers: BTreeMap::new(),
+            peers: Vec::new(),
+            most_peers: DEFAULT_PEERS,
+            policy: None,
         })
+    }
+
+    /// The same member remembering at most `budget` roots, whatever it was
+    /// started or kept with ([`LightView::with_budget`]): what a board read
+    /// back from its flash holds itself to, so one provisioned with a longer
+    /// memory gives back the heap it held.
+    #[must_use]
+    pub fn with_budget(mut self, budget: usize) -> Self {
+        self.view = self.view.with_budget(budget);
+        self
+    }
+
+    /// How many roots it remembers on its chain.
+    #[must_use]
+    pub fn remembered(&self) -> usize {
+        self.view.remembered()
+    }
+
+    /// The same member keeping at most `most` peers, whatever it held: those
+    /// learned least recently past it are forgotten at once. What a board
+    /// holds itself to, as every peer costs it some 0.5 to 0.9 KB. A peer
+    /// forgotten loses nothing it is owed: it proves itself again as it next
+    /// opens or is looked up, and is asked to renew only where its proof is
+    /// older than a root whose delta this member kept in part.
+    #[must_use]
+    pub fn with_peers(mut self, most: usize) -> Self {
+        self.most_peers = most;
+        self.trim_peers();
+        self.peers.shrink_to_fit();
+        self
+    }
+
+    /// How many peers it keeps now.
+    #[must_use]
+    pub fn peers(&self) -> usize {
+        self.peers.len()
+    }
+
+    /// Keeps `known` as the peer learned most recently, forgetting the one
+    /// learned least recently past [`Self::with_peers`].
+    fn remember(&mut self, known: Known) {
+        let device = known.leaf.record.id;
+        self.peers.retain(|kept| kept.leaf.record.id != device);
+        self.peers.push(known);
+        self.trim_peers();
+    }
+
+    fn trim_peers(&mut self) {
+        let over = self.peers.len().saturating_sub(self.most_peers);
+        self.peers.drain(..over);
     }
 
     /// Whether this member was admitted: it holds its own proof.
@@ -187,20 +300,112 @@ impl LightMember {
         }
     }
 
-    /// What this device shows a peer, as bytes: nothing while it awaits
-    /// admission.
+    /// Its own leaf, once admitted.
     #[must_use]
-    pub fn evidence(&self) -> Vec<u8> {
+    pub const fn own_leaf(&self) -> Option<&DeviceLeaf> {
         match &self.own {
-            Own::Admitted(own) => own.to_bytes(),
-            Own::Awaiting { .. } => Vec::new(),
+            Own::Admitted(own) => Some(&own.leaf),
+            Own::Awaiting { .. } => None,
         }
+    }
+
+    /// The devices whose entries it keeps of a root's delta as it reads one:
+    /// itself, its contact, the peers it holds, and the admins it saw sign a
+    /// root (`light-streaming` D4).
+    #[must_use]
+    pub fn keeping(&self) -> Vec<DeviceId> {
+        let mut keep: Vec<DeviceId> = Vec::with_capacity(
+            self.peers.len().saturating_add(self.view.signers().len()).saturating_add(2),
+        );
+        keep.push(self.device());
+        keep.push(self.contact());
+        keep.extend(self.peers.iter().map(|known| known.leaf.record.id));
+        keep.extend(self.view.signers().iter().copied());
+        keep.sort_unstable();
+        keep.dedup();
+        keep
+    }
+
+    /// A reader of a root's stream for this member: keeping
+    /// [`Self::keeping`], and taking a head of at most `room` bytes.
+    #[must_use]
+    pub fn reader(&self, stream: Option<StreamId>, room: usize) -> RootReader {
+        RootReader::new(stream, self.keeping(), room)
+    }
+
+    /// What offering the root a reader's head states would come to, where the
+    /// head alone tells: one already held, refused, or needing the chain
+    /// first. `None` where its delta is needed. Asked before the entries are
+    /// taken, so a root not wanted is not read.
+    #[must_use]
+    pub fn prejudge(&self, head: &Snapshot) -> Option<RootOutcome> {
+        self.view.prejudge(head)
     }
 
     /// The parameters this member uses.
     #[must_use]
     pub const fn params(&self) -> &NetworkParams {
         &self.params
+    }
+
+    /// The groups this member is judged by, as its leaf carries them
+    /// (`leaf::judged_groups`).
+    #[must_use]
+    pub fn own_groups(&self) -> Vec<crate::leaf::Group> {
+        match &self.own {
+            Own::Admitted(own) => own.leaf.judged_groups(),
+            Own::Awaiting { .. } => Vec::new(),
+        }
+    }
+
+    /// The destinations whose leaves govern this member: its own groups', and
+    /// `*`'s (`access-control`).
+    #[must_use]
+    pub fn destinations(&self) -> Vec<crate::leaf::Group> {
+        let mut destinations = crate::policy::governing(&self.own_groups());
+        destinations.sort();
+        destinations.dedup();
+        destinations
+    }
+
+    /// What a store must hold for this member under its parameters: the
+    /// leaves of its destinations, proved against the policy root. `None`
+    /// where the network has no policy.
+    #[must_use]
+    pub fn policy_key(&self) -> Option<crate::policy::StoreKey> {
+        let root = self.params.policy.as_ref()?.root();
+        Some(crate::policy::StoreKey::new(root, &self.destinations()))
+    }
+
+    /// What became of the policy leaves, last this member tried; `None`
+    /// before it tried.
+    #[must_use]
+    pub const fn policy_taken(&self) -> Option<crate::policy::Taken> {
+        self.policy
+    }
+
+    /// Records what became of the policy leaves.
+    pub const fn set_policy_taken(&mut self, taken: crate::policy::Taken) {
+        self.policy = Some(taken);
+    }
+
+    /// What a peer carrying `opener` may open towards this member, from the
+    /// leaves in `store`: everything with no policy, nothing while the store
+    /// holds no leaves for this member's [`Self::policy_key`], or where what
+    /// matched cannot be held.
+    #[must_use]
+    pub fn allowance_for(
+        &self,
+        store: &mut dyn crate::policy::PolicyStore,
+        opener: &[crate::leaf::Group],
+    ) -> crate::policy::Allowance {
+        let Some(key) = self.policy_key() else {
+            return crate::policy::Allowance::everything();
+        };
+        if store.held() != Some(key) {
+            return crate::policy::Allowance::default();
+        }
+        crate::policy::allowance_from(store, opener, &self.own_groups()).unwrap_or_default()
     }
 
     /// The full member this one reaches first where it knows no anchor: the
@@ -214,6 +419,19 @@ impl LightMember {
     #[must_use]
     pub fn current(&self) -> Option<Hash> {
         self.view.current()
+    }
+
+    /// Whether `root` is one this member remembers, on its chain or set aside.
+    #[must_use]
+    pub fn knows(&self, root: &Hash) -> bool {
+        self.view.knows(root)
+    }
+
+    /// Whether `root` is its current root, or one set aside: a root named so
+    /// need not be read ([`LightView::holds`]).
+    #[must_use]
+    pub fn holds(&self, root: &Hash) -> bool {
+        self.view.holds(root)
     }
 
     /// Where a peer's compact evidence rests on `against`, a root this member
@@ -263,12 +481,35 @@ impl LightMember {
     /// checked whose leaf says they are full. Sorted.
     #[must_use]
     pub fn known_fulls(&self) -> Vec<DeviceId> {
-        self.peers
-            .values()
+        let mut fulls: Vec<DeviceId> = self
+            .peers
+            .iter()
             .filter(|known| known.leaf.settings.mode == Mode::Full)
             .map(|known| known.leaf.record.id)
             .filter(|device| *device != self.contact())
-            .collect()
+            .collect();
+        fulls.sort_unstable();
+        fulls
+    }
+
+    /// Whether `key` is the transport key of a full member this one knows: its
+    /// contact, where nothing since revoked it, or a full member it checked.
+    /// One it trusts to serve it roots before a peer it has yet to judge.
+    #[must_use]
+    pub fn knows_full_by_key(&self, key: &[u8]) -> bool {
+        let contact = (!self.view.invalidated(&self.contact.record.id)).then_some(&self.contact);
+        let fulls = self
+            .peers
+            .iter()
+            .map(|known| &known.leaf)
+            .filter(|leaf| leaf.settings.mode == Mode::Full);
+        contact.into_iter().chain(fulls).any(|leaf| {
+            leaf.record.keys.iter().any(|entry| {
+                entry.purpose == KeyPurpose::Transport
+                    && entry.alg == crate::types::Algorithm::Ed25519
+                    && entry.value == key
+            })
+        })
     }
 
     /// Takes the parameters a full member handed over, with the root of the
@@ -289,14 +530,25 @@ impl LightMember {
         Ok(changed)
     }
 
+    /// Whether this member's own proof rests on a root before its current one:
+    /// still believed by a member that kept every delta since, but not by one
+    /// that kept a delta since in part and did not know this member then
+    /// (`light-streaming` D8). Renewed once, it follows the current root.
+    #[must_use]
+    pub fn proof_behind(&self) -> bool {
+        match &self.own {
+            Own::Admitted(own) => self.view.current().is_some_and(|current| current != own.against),
+            Own::Awaiting { .. } => false,
+        }
+    }
+
     /// Whether this member's own proof must be renewed: a root it holds names
     /// it, or no root it remembers is the one its proof rests on.
     #[must_use]
     pub fn needs_renewal(&self) -> bool {
         // Awaiting admission, its proof is what it asks for.
         let Own::Admitted(own) = &self.own else { return true };
-        let Ok(root) = RawSnapshot::decode(&own.root) else { return true };
-        self.view.standing(&self.device(), &root.body().root) != ProofVerdict::Accepted
+        self.view.standing(&self.device(), &own.against) != ProofVerdict::Accepted
     }
 
     /// The state this member knows: itself and the peers it checked, under its
@@ -313,7 +565,7 @@ impl LightMember {
             Own::Awaiting { .. } => None,
         };
         let leaves =
-            own.into_iter().chain(contact).chain(self.peers.values().map(|known| &known.leaf));
+            own.into_iter().chain(contact).chain(self.peers.iter().map(|known| &known.leaf));
         for leaf in leaves {
             state.devices.insert(leaf.record.id, leaf.record.clone());
             state.set_settings(leaf.record.id, leaf.settings.clone());
@@ -349,8 +601,22 @@ impl LightMember {
         Ok(self.offer_signed(&signed_raw(root)?))
     }
 
+    /// Offers a root read in pieces (`crate::stream`), its delta kept for
+    /// [`Self::keeping`]. On adopting one, the peers it names are forgotten,
+    /// as by [`Self::offer_root`].
+    pub fn offer_read(&mut self, read: &ReadRoot) -> RootOutcome {
+        let outcome = self.view.offer_read(read);
+        self.after_offer(&read.root, outcome)
+    }
+
     fn offer_signed(&mut self, root: &Snapshot) -> RootOutcome {
         let outcome = self.view.offer(root);
+        self.after_offer(root, outcome)
+    }
+
+    /// What follows a root offered: the contact it names, the peers it names
+    /// forgotten.
+    fn after_offer(&mut self, root: &Snapshot, outcome: RootOutcome) -> RootOutcome {
         // A root the founder signed names no device to call: the member keeps
         // calling the one it had.
         if matches!(outcome, RootOutcome::Adopted | RootOutcome::Switched)
@@ -361,7 +627,8 @@ impl LightMember {
         if matches!(outcome, RootOutcome::Adopted | RootOutcome::Switched | RootOutcome::KeptAside)
         {
             let view = &self.view;
-            self.peers.retain(|device, known| {
+            self.peers.retain(|known| {
+                let device = &known.leaf.record.id;
                 !view.invalidated(device)
                     && view.standing(device, &known.against) != ProofVerdict::Refused
             });
@@ -388,7 +655,7 @@ impl LightMember {
         if device == self.device() {
             return Ok(device);
         }
-        self.peers.insert(device, Known { leaf: evidence.leaf, proof: evidence.proof, against });
+        self.remember(Known { leaf: evidence.leaf, proof: evidence.proof, against });
         Ok(device)
     }
 
@@ -396,7 +663,7 @@ impl LightMember {
     #[must_use]
     pub fn shown(&self) -> Vec<u8> {
         match &self.own {
-            Own::Admitted(own) => own.shown().map_or_else(|_| Vec::new(), |shown| shown.to_bytes()),
+            Own::Admitted(own) => own.to_bytes(),
             Own::Awaiting { .. } => Vec::new(),
         }
     }
@@ -417,10 +684,7 @@ impl LightMember {
         }
         let device = shown.leaf.record.id;
         if device != self.device() {
-            self.peers.insert(
-                device,
-                Known { leaf: shown.leaf, proof: shown.proof, against: shown.against },
-            );
+            self.remember(Known { leaf: shown.leaf, proof: shown.proof, against: shown.against });
         }
         Ok(device)
     }
@@ -434,11 +698,21 @@ impl LightMember {
     /// When it is not this device's, names other keys than those it made, or
     /// this member does not believe it.
     pub fn renew(&mut self, evidence: Evidence) -> Result<()> {
-        if evidence.leaf.record.id != self.device() {
+        self.renew_shown(evidence.shown()?)
+    }
+
+    /// [`Self::renew`], from the leaf, its proof and the hash of the root they
+    /// rest on: what a full member hands a light member (`light-streaming`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::renew`].
+    pub fn renew_shown(&mut self, shown: Shown) -> Result<()> {
+        if shown.leaf.record.id != self.device() {
             return Err(Error::InvalidValue("another device's evidence"));
         }
         if let Own::Awaiting { keys, .. } = &self.own {
-            let mut named = evidence.leaf.record.keys.clone();
+            let mut named = shown.leaf.record.keys.clone();
             let mut made = keys.clone();
             named.sort_by(|one, other| one.value.cmp(&other.value));
             made.sort_by(|one, other| one.value.cmp(&other.value));
@@ -446,13 +720,10 @@ impl LightMember {
                 return Err(Error::InvalidValue("a leaf naming other keys than this device made"));
             }
         }
-        let root = RawSnapshot::decode(&evidence.root)?;
-        if self.view.judge(&evidence.leaf, &evidence.proof, &root.body().root)
-            != ProofVerdict::Accepted
-        {
+        if self.view.judge(&shown.leaf, &shown.proof, &shown.against) != ProofVerdict::Accepted {
             return Err(Error::SignatureInvalid);
         }
-        self.own = Own::Admitted(evidence);
+        self.own = Own::Admitted(shown);
         Ok(())
     }
 
@@ -461,29 +732,47 @@ impl LightMember {
         self.params = params;
     }
 
-    /// Its canonical bytes.
+    /// Its canonical bytes: [`Self::write_pieces`] one after another.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut writer = Writer::new();
-        writer.map(6);
-        writer.key("own").bytes(&self.own.to_bytes());
-        writer.key("view");
-        self.view.encode(&mut writer);
-        writer.key("peers").array(self.peers.len() as u64);
-        for known in self.peers.values() {
-            writer.map(3);
-            writer.key("leaf");
-            known.leaf.encode(&mut writer);
-            writer.key("proof");
-            known.proof.encode(&mut writer);
-            writer.key("against").bytes(&known.against);
+        let mut bytes = Vec::new();
+        self.write_pieces(&mut |piece| bytes.extend_from_slice(piece));
+        bytes
+    }
+
+    /// Its canonical bytes in pieces, handed to `put` in order: each small
+    /// whatever the whole (its own proof, a peer's, a root it remembers, a
+    /// device of a delta), so that a board writes itself to its flash without
+    /// holding the whole in one block, which its heap, broken up, may not have
+    /// (`light-streaming`, C3 run of 2026-12-05). Put back together they are
+    /// [`Self::to_bytes`].
+    pub fn write_pieces(&self, put: &mut dyn FnMut(&[u8])) {
+        piece(put, |writer| {
+            writer.map(6);
+            writer.key("own").bytes(&self.own.to_bytes());
+            writer.key("view");
+        });
+        self.view.encode_pieces(put);
+        piece(put, |writer| {
+            writer.key("peers").array(self.peers.len() as u64);
+        });
+        for known in &self.peers {
+            piece(put, |writer| {
+                writer.map(3);
+                writer.key("leaf");
+                known.leaf.encode(writer);
+                writer.key("proof");
+                known.proof.encode(writer);
+                writer.key("against").bytes(&known.against);
+            });
         }
-        writer.key("params");
-        self.params.encode(&mut writer);
-        writer.key("contact");
-        self.contact.encode(&mut writer);
-        writer.key("network").bytes(self.network.as_bytes());
-        writer.finish()
+        piece(put, |writer| {
+            writer.key("params");
+            self.params.encode(writer);
+            writer.key("contact");
+            self.contact.encode(writer);
+            writer.key("network").bytes(self.network.as_bytes());
+        });
     }
 
     /// Reads a member back.
@@ -498,7 +787,7 @@ impl LightMember {
         let view = LightView::decode(map.key("view")?)?;
         let peers_reader = map.key("peers")?;
         let count = peers_reader.array(input.len(), "known peers")?;
-        let mut peers = BTreeMap::new();
+        let mut peers: Vec<Known> = Vec::with_capacity(count.min(DEFAULT_PEERS));
         for _ in 0..count {
             let mut entry = peers_reader.map(KNOWN_PEER_SCHEMA)?;
             let leaf = DeviceLeaf::decode(entry.key("leaf")?)?;
@@ -506,14 +795,29 @@ impl LightMember {
             let against = Hash::try_from(entry.key("against")?.fixed_bytes(32)?)
                 .map_err(|_| Error::IdentifierLength)?;
             entry.finish()?;
-            peers.insert(leaf.record.id, Known { leaf, proof, against });
+            // Each peer once: they are kept in the order they were learned.
+            if peers.iter().any(|kept| kept.leaf.record.id == leaf.record.id) {
+                return Err(Error::NonCanonical);
+            }
+            peers.push(Known { leaf, proof, against });
         }
         let params = NetworkParams::decode(map.key("params")?)?;
         let contact = DeviceLeaf::decode(map.key("contact")?)?;
         let network = NetworkId::decode(map.key("network")?)?;
         map.finish()?;
         reader.finish()?;
-        Ok(Self { network, own, view, params, peers, contact })
+        let mut member = Self {
+            network,
+            own,
+            view,
+            params,
+            peers,
+            most_peers: DEFAULT_PEERS,
+            contact,
+            policy: None,
+        };
+        member.trim_peers();
+        Ok(member)
     }
 }
 
@@ -534,10 +838,15 @@ impl Own {
         }
     }
 
-    /// Reads it back: evidence, or the keys of a member awaiting admission.
+    /// Reads it back: its leaf, proof and root's hash; the evidence a member
+    /// saved before kept with the root's bytes, of which the hash is kept
+    /// from now on; or the keys of a member awaiting admission.
     fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        if let Ok(own) = Evidence::from_bytes(bytes) {
+        if let Ok(own) = Shown::from_bytes(bytes) {
             return Ok(Self::Admitted(own));
+        }
+        if let Ok(own) = Evidence::from_bytes(bytes) {
+            return Ok(Self::Admitted(own.shown()?));
         }
         let mut reader = Reader::new(bytes);
         let mut map = reader.map(AWAITING_SCHEMA)?;

@@ -65,7 +65,8 @@ in**.
 - **Addresses and names.** Each device gets an IPv6 address derived from its key, plus an IPv4
   address in the CGNAT range. Names resolve under the network's own suffix, `home.internal` by
   default, and only for that suffix: the rest of your DNS is untouched.
-- **What a device exposes.** Nothing, until you `expose` a port to one network.
+- **What a device exposes.** Nothing, until you `expose` a port to one network; under the network's
+  access policy, only to the members it allows.
 
 The exact formats are written down next to the code that reads them: see the `FORMAT.md` files under
 `crates/`.
@@ -93,8 +94,8 @@ is unknown: *More info → Run anyway*.
 4 or 5 on a 64-bit system among them), unpack it and run its install script:
 
 ```sh
-tar xzf peerfectly-0.7.0-linux-x86_64.tar.gz
-sudo ./peerfectly-0.7.0-linux-x86_64/install.sh
+tar xzf peerfectly-0.8.0-linux-x86_64.tar.gz
+sudo ./peerfectly-0.8.0-linux-x86_64/install.sh
 ```
 
 The script checks everything it needs before it writes anything, and tells you which packages are
@@ -109,7 +110,7 @@ built it, from which commit, on which runner. To check that a file came out of t
 release workflow and not off someone's laptop, use the [GitHub CLI](https://cli.github.com/):
 
 ```sh
-gh attestation verify peerfectly-0.7.0-linux-x86_64.tar.gz --repo nohostalgia/peerfectly
+gh attestation verify peerfectly-0.8.0-linux-x86_64.tar.gz --repo nohostalgia/peerfectly
 ```
 
 That tells you where the file was built. It isn't a code signature: Windows doesn't read it, and
@@ -185,6 +186,21 @@ need nothing more; everything else needs an elevated console on Windows and `sud
 For many devices at once, such as boards that made their own keys, an admin writes their public
 keys in a batch file and admits them with one consent: `peerfectly admit --batch boards.json
 --light`. `peerfectly set-anchors <name>...` names the full members light members should turn to.
+
+Who may open connections towards whom is the network's access policy. Devices carry groups,
+`peerfectly groups <name> role:sensore site:milano`, listed for every device with `peerfectly
+groups ls`, and entries say who may open towards a group:
+`peerfectly policy add role:controller --from role:sensore --same site --ports "tcp 1883"`. Each
+device filters what opens towards itself, on every platform, boards included; the roster and
+revocations reach every device whatever the policy says. Every change shows who gains and who loses
+what before it is signed. `peerfectly policy export` and `policy apply <file>` keep the whole policy
+in a file. Every admin is in the group `admin`, by its role, and `*` as a destination is every
+device: `peerfectly policy add '*' --from admin` lets the admins reach everything, which being an
+admin does not do by itself. The policy and `expose` add up: on Windows and Linux an opening the
+policy allows still needs its port exposed, and an exposed port is open only to the members the
+policy allows. A light member keeps only the entries towards its own groups, within the room it
+declared when it was admitted; a board declares it from its `policy` partition, and `peers` shows
+it. A change that would give a light member more is refused before it is signed.
 
 A device talks to another only while something is going between them, so the network costs next to
 nothing when you're not using it. The trade is a short pause, usually well under a second, on the

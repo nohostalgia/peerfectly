@@ -418,11 +418,49 @@ Admins are always full.
 - **No renewal parameter.** A peer's proof is accepted while the light member still remembers the
   changes from that proof's root to its own. How many it remembers is bounded by its memory. A home
   network practically never asks it to renew; a busy fleet asks within hours.
-- **It receives roots, not operations,** and asks for what it needs.
-- **It is checked at every session.** Each side of a session sends its leaf, proof and root as the
-  first frame, before any payload. A full member always sends its own, because the other side may be
-  light. Access groups, held in the leaf, are judged once per session from the initiator's verified
-  leaf, so nothing is added to the packet path.
+- **It receives roots, not operations,** and asks for what it needs. It never holds a root whole:
+  it is told of one by its name, reads its head, then the devices its delta names in pieces,
+  verifying the signature over every byte as they come, and keeps of the delta only itself and the
+  devices it knows. Its own proof follows the root it holds: pushed with the root, or renewed
+  once where the root came without it, so a peer that never met it believes it. A peer whose
+  proof is older than a delta kept so renews it; while two admins' roots are not yet joined, it
+  waits for the root that joins them.
+- **It is checked at every session.** Each side of a session sends its leaf, proof and the hash of
+  its root as the first frame, before any payload. A full member always sends its own, because the other side may be
+  light. The peer's access groups, held in that leaf, decide what it may open towards this member
+  (§5.5).
+- **It holds the policy by its root,** and the leaves of its own groups, each with its proof, as the
+  full member that brings it a root hands them over: a few hundred bytes, however large the network.
+
+### 5.5 Access control
+
+Who may open connections towards whom is the network's **access policy**, signed in the roster like
+everything else. Devices carry **groups**, plain names or `key:value` such as `role:sensore` or
+`site:milano`. The policy is one leaf per destination group, holding entries that say who may open
+towards that group's members: a group or `*`, keys both ends must share (`same site`), and ports.
+The leaf of `*` holds entries towards every device. With no policy every member reaches every
+member, as before.
+
+- **`admin` is every admin's group, by its role.** Nobody gives it or removes it: a promotion and a
+  demotion do, and a demotion cuts what only `admin` allowed. Being an admin opens nothing by
+  itself: an admin's device is the one most often lost, its traffic is not behind the signing
+  passphrase, and what reaches what stays written in the policy alone. "The admins reach every
+  device" is one entry, `from admin` in the leaf of `*`.
+
+- **The receiver decides, at each opening.** A device judges only what opens towards itself — a TCP
+  SYN, a UDP datagram to a port it serves, a ping — from the leaves of its own groups and of `*`,
+  and the opener's verified groups. Replies to what it opened pass. What it may open towards others is the
+  others' to judge, so nobody needs anyone else's leaves.
+- **Sessions always open.** The roster, roots and revocations cross every session whatever the
+  policy says: a policy can keep two devices from exchanging traffic, never from learning a
+  revocation. "No access" is an empty allowance on a session that still carries the control plane.
+- **In the packet path, on every platform**, the same code: desktop, phone and board. A refused
+  opening is answered (a reset, an ICMP "prohibited") so it fails at once. A restriction **cuts**
+  the connections it no longer allows, at both ends, from the flows each device follows.
+- **Changed by an admin, after a dry run** that lists, by class of groups, who gains and who loses
+  what; signed only once confirmed against the state it was computed on. A light member's leaves
+  are checked against the room it declared when it was admitted before anything is signed; it
+  takes them in pieces, verified as they come, and keeps them across restarts.
 
 ### 5.4 Anchors
 
@@ -502,7 +540,10 @@ These are documented publicly rather than left for a researcher to find.
 | **No post-quantum protection of traffic**: sessions recorded now are readable by a future quantum computer | Not yet: the Noise PSK slot is where a key agreed out of band would go (as Rosenpass does for WireGuard), and that is convesso's to add. The roster's signatures are agile in their algorithm already |
 | **An invite is a bearer token:** whoever holds it can send a request in its name | Single use, an expiry (a day by default), and the admin's review before signing, which shows each request's key fingerprint and arrival time. In person, compare the fingerprint the joining device shows. A theft shows mostly as a join that never ends (§3.4) |
 | **A person doesn't compare the fingerprint** | nothing more: the invite is the anchor of trust, and the fingerprint is the check for those who can make it. A short code was removed because remotely it was a second bearer secret and it could be ground (§3.4) |
-| **No access list per peer:** every member reaches every exposed service | known, not yet built. Nothing is open until the person opens it: `expose` opens a port to **one** network, through its interface only. What is exposed to a network is reachable by all its members. On Windows, `expose` *opens*, it does not close: a program Windows' own prompt allowed stays reachable from the LAN regardless |
+| **A restriction travels by contagion:** a device cut off from every member keeps allowing what the old policy allowed until it syncs | as a revocation does (above). Connected devices apply it within seconds, and cut the connections it removes. An urgent case is a revocation, which closes every session with the device |
+| **A board follows few connections** (32 TCP, 16 UDP) to be able to cut them | Past them a new opening is refused rather than let through uncuttable: a peer keeping many connections open to a board refuses only its own new ones |
+| **A first policy splits off devices not yet updated** | Said before it is signed: every device must run the version that knows policies, and an older one stops receiving the roster until it is updated |
+| **Without a policy, every member reaches every exposed service** | `expose` opens a port to **one** network, through its interface only, and an access policy (§5.5) says which members may open it. On Windows, `expose` *opens*, it does not close: a program Windows' own prompt allowed stays reachable from the LAN regardless |
 | **We write the client:** an update could exfiltrate keys | open source and **reproducible builds**. Without them, the central property is a promise instead of something you can check |
 | **One VPN tunnel at a time** on Android and iOS | none: a platform limit |
 
@@ -559,7 +600,8 @@ sells itself on not depending on anyone.
 - iOS.
 - Public bindings, public DNS, ACME, an SNI proxy.
 - **Splitting the founder's words** (k of n) and threshold signatures for the founder.
-- Subnets, exit nodes, access lists.
+- Subnets and exit nodes. An access policy's entries reserve a destination field for subnet
+  routers, refused until they exist.
 
 ### 10.4 The measurement that gates the architecture
 

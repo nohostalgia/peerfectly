@@ -19,9 +19,13 @@
 //! BEHIND   7 | id | root: 32 bytes
 //! ROOTS    8 | id | roots
 //! PART     9 | id | sequence: u32 BE | last: u8 | piece
+//! ASK     12 | id | stream: 32 bytes | at: u32 BE
+//! PIECE   13 | id | bytes
 //!
 //! limits = largest message: u32 BE | largest frame: u32 BE
 //! ```
+//!
+//! (10 and 11 are `NOTICE` and `NOTICED`, below: they belong to no session.)
 //!
 //! Every frame but `PACKET` travels as a reliable message: whole where it fits
 //! the largest message its receiver takes, else in `PART`s (`crate::parts`).
@@ -29,7 +33,9 @@
 //! and the largest frame it puts back together: a computer takes a payload of
 //! the interface's largest size in one message, a microcontroller 2 KB.
 //! Version 4: before it every end took the computer's sizes, and a
-//! microcontroller could not.
+//! microcontroller could not. Version 5: an end is taken at its word down to
+//! [`Limits::LEAST`], and sent nothing larger than it declared; before it every
+//! end was assumed to put back together a frame of 72 KB.
 //!
 //! `evidence` is what the sender shows of its membership — its leaf, the
 //! proof of it and the hash of the root they rest on, as
@@ -42,8 +48,17 @@
 //! session opens. Shown evidence resting on a root it does not know, it says
 //! the root it holds instead of refusing; the other side answers with the
 //! roots taken after it, each verified against the one before as it is taken,
-//! and the evidence is judged again once they are. `roots` is opaque here: what the serving side's source gives, and
-//! what the taking side reads.
+//! and the evidence is judged again once they are. `roots` is opaque here: what
+//! the serving side's source gives, and what the taking side reads. In version
+//! 5 it names the roots rather than carrying them: each root's state root and
+//! the id of its stream (`roster::stream`), which the taking side asks for in
+//! pieces with `ASK`, from `at` on, and is answered with a `PIECE` of at most
+//! the frame it declared; an empty `PIECE` says the root is no longer held. A
+//! root a light member reads is never carried whole (`light-streaming`).
+//!
+//! An end of version 5 that holds a roster also answers an `OPEN` of version 4
+//! ([`PREVIOUS_VERSION`]), in that version: a network mixing the two keeps its
+//! sessions while it is brought up to date.
 //!
 //! Decoding never panics: a frame that is truncated or of an unknown kind is
 //! refused whole.
@@ -52,7 +67,19 @@ use alloc::vec::Vec;
 
 /// The version of this protocol. Carried in `OPEN`, so two ends that disagree
 /// say so rather than misreading each other.
-pub const VERSION: u8 = 4;
+pub const VERSION: u8 = 5;
+
+/// The version before this one, which an end holding a roster still answers
+/// in: its `OPEN` reads as this one's does, and what differs is what `ROOTS`
+/// carries, which the answering side chooses by the version it was opened in.
+pub const PREVIOUS_VERSION: u8 = 4;
+
+/// Whether an `OPEN` of `version` is read for its limits and evidence: this
+/// version, or the one before.
+#[must_use]
+pub const fn is_read(version: u8) -> bool {
+    version == VERSION || version == PREVIOUS_VERSION
+}
 
 /// The bytes in front of a payload: kind, id.
 pub const PAYLOAD_HEADER: usize = 9;
@@ -86,8 +113,17 @@ pub struct Limits {
 impl Limits {
     /// What every end takes at least, and what is assumed of a peer until it
     /// says: a convesso message of a microcontroller's largest size, and a
-    /// frame holding a root of the largest size (`roster::limits`) and more.
-    pub const LEAST: Self = Self { message: 2_048, frame: 72 * 1_024 };
+    /// frame holding an opening of the largest size
+    /// ([`crate::parts::MAX_OPENING`]), which every end puts back together
+    /// anyway. Not a root: a root goes to whoever cannot take it whole in
+    /// pieces (version 5). It was 72 KB, a root of the largest size and more,
+    /// which a microcontroller could not hold.
+    pub const LEAST: Self = Self { message: 2_048, frame: crate::parts::MAX_OPENING as u32 };
+
+    /// What version 4 assumed every end takes: a frame holding a root of the
+    /// largest size (`roster::limits`) and more. A peer opening in that
+    /// version is read so, as it reads this end.
+    pub const LEAST_OF_VERSION_4: Self = Self { message: 2_048, frame: 72 * 1_024 };
 
     /// The larger of these and [`Self::LEAST`], field by field: an end saying
     /// less than every end takes is read as taking that.
@@ -97,6 +133,16 @@ impl Limits {
             message: self.message.max(Self::LEAST.message),
             frame: self.frame.max(Self::LEAST.frame),
         }
+    }
+
+    /// What an end that opened in `version` is read as taking: in version 4,
+    /// at least [`Self::LEAST_OF_VERSION_4`], as that version assumed; else at
+    /// least [`Self::LEAST`].
+    #[must_use]
+    pub fn as_read_in(self, version: u8) -> Self {
+        let least =
+            if version == PREVIOUS_VERSION { Self::LEAST_OF_VERSION_4 } else { Self::LEAST };
+        Self { message: self.message.max(least.message), frame: self.frame.max(least.frame) }
     }
 
     /// The largest message, as a length.
@@ -240,6 +286,24 @@ pub enum Frame {
         /// The roots, as the answering side's source gives them.
         roots: Vec<u8>,
     },
+    /// A piece of a root's stream asked for, while a session opens
+    /// (version 5).
+    Ask {
+        /// The session's id.
+        id: SessionId,
+        /// The stream's id (`roster::stream::StreamId`).
+        stream: [u8; 32],
+        /// The first byte asked for.
+        at: u32,
+    },
+    /// The piece asked for, at most the frame the asker declared; empty where
+    /// the root is no longer held (version 5).
+    Piece {
+        /// The session's id.
+        id: SessionId,
+        /// The stream's bytes from where they were asked.
+        bytes: Vec<u8>,
+    },
     /// A revocation of the device it is sent to, and nothing else
     /// (offline-founder design §16): sent outside any session, by a member
     /// refusing a device it holds as revoked, or pushed to that device under a
@@ -266,6 +330,11 @@ const ROOTS: u8 = 8;
 pub(crate) const PART: u8 = 9;
 const NOTICE: u8 = 10;
 const NOTICED: u8 = 11;
+const ASK: u8 = 12;
+const PIECE: u8 = 13;
+
+/// The bytes in front of a piece's bytes: kind, id.
+pub const PIECE_HEADER: usize = 9;
 
 impl Frame {
     /// The frame's bytes.
@@ -318,6 +387,18 @@ impl Frame {
                 out.extend_from_slice(&id.to_be_bytes());
                 out.extend_from_slice(roots);
             }
+            Self::Ask { id, stream, at } => {
+                out.push(ASK);
+                out.extend_from_slice(&id.to_be_bytes());
+                out.extend_from_slice(stream);
+                out.extend_from_slice(&at.to_be_bytes());
+            }
+            Self::Piece { id, bytes } => {
+                out.reserve(PIECE_HEADER.saturating_add(bytes.len()));
+                out.push(PIECE);
+                out.extend_from_slice(&id.to_be_bytes());
+                out.extend_from_slice(bytes);
+            }
             Self::Notice { revocation } => {
                 out.push(NOTICE);
                 out.extend_from_slice(revocation);
@@ -335,7 +416,7 @@ impl Frame {
             OPEN => {
                 let (&version, rest) = rest.split_first()?;
                 let (id, rest) = id_and_rest(rest)?;
-                if version != VERSION {
+                if !is_read(version) {
                     // Another version: what follows is not read, and the
                     // version alone is answered.
                     return Some(Self::Open {
@@ -381,6 +462,16 @@ impl Frame {
             ROOTS => {
                 let (id, roots) = id_and_rest(rest)?;
                 Some(Self::Roots { id, roots: roots.to_vec() })
+            }
+            ASK => {
+                let (id, rest) = id_and_rest(rest)?;
+                let (stream, at) = rest.split_first_chunk::<32>()?;
+                let at: [u8; 4] = at.try_into().ok()?;
+                Some(Self::Ask { id, stream: *stream, at: u32::from_be_bytes(at) })
+            }
+            PIECE => {
+                let (id, bytes) = id_and_rest(rest)?;
+                Some(Self::Piece { id, bytes: bytes.to_vec() })
             }
             NOTICE if !rest.is_empty() => Some(Self::Notice { revocation: rest.to_vec() }),
             NOTICED if rest.is_empty() => Some(Self::Noticed),
@@ -433,6 +524,9 @@ mod tests {
             Frame::Roots { id: 6, roots: Vec::new() },
             Frame::Notice { revocation: vec![7; 200] },
             Frame::Noticed,
+            Frame::Ask { id: 11, stream: [8; 32], at: 70_000 },
+            Frame::Piece { id: 12, bytes: vec![9; 1_536] },
+            Frame::Piece { id: 12, bytes: Vec::new() },
         ]
     }
 
@@ -454,7 +548,7 @@ mod tests {
                 Frame::Open { .. } => 18,
                 Frame::Accept { .. } => 17,
                 Frame::Packet { .. } => PACKET_HEADER.saturating_add(1),
-                Frame::Roots { .. } => 9,
+                Frame::Roots { .. } | Frame::Piece { .. } => 9,
                 // The revocation is its tail, and a cut one fails its signature.
                 Frame::Notice { .. } => 2,
                 _ => bytes.len(),
@@ -468,7 +562,7 @@ mod tests {
     #[test]
     fn an_unknown_kind_is_refused() {
         assert_eq!(Frame::decode(&[0, 0, 0, 0, 0, 0, 0, 0, 0]), None);
-        assert_eq!(Frame::decode(&[12, 0, 0, 0, 0, 0, 0, 0, 0]), None);
+        assert_eq!(Frame::decode(&[14, 0, 0, 0, 0, 0, 0, 0, 0]), None);
         // A notice carries something; an acknowledgement nothing.
         assert_eq!(Frame::decode(&[10]), None);
         assert_eq!(Frame::decode(&[11, 0]), None);
@@ -485,6 +579,34 @@ mod tests {
             Frame::decode(&old),
             Some(Frame::Open { version: 3, id: 5, limits: Limits::LEAST, evidence: Vec::new() })
         );
+    }
+
+    /// An `OPEN` of version 4 is read whole, for an end holding a roster to
+    /// answer it in that version.
+    #[test]
+    fn an_open_of_version_4_is_read_whole() {
+        let open = Frame::Open {
+            version: PREVIOUS_VERSION,
+            id: 6,
+            limits: Limits { message: 2_048, frame: 73_728 },
+            evidence: vec![4; 300],
+        };
+        assert_eq!(Frame::decode(&open.encode()), Some(open));
+    }
+
+    /// An end is taken at its word down to the least every end takes, a frame
+    /// below the old 72 KB floor included; one opening in version 4 is read
+    /// as that version read every end.
+    #[test]
+    fn limits_below_the_old_floor_are_kept() {
+        let board = Limits { message: 2_048, frame: 12_288 };
+        assert_eq!(board.at_least_the_least(), board);
+        assert_eq!(board.as_read_in(VERSION), board);
+        assert_eq!(board.as_read_in(PREVIOUS_VERSION), Limits::LEAST_OF_VERSION_4);
+        let tiny = Limits { message: 100, frame: 100 };
+        assert_eq!(tiny.at_least_the_least(), Limits::LEAST);
+        assert!(Limits::LEAST.frame_len() < 72 * 1_024);
+        assert_eq!(Limits::LEAST.frame_len(), crate::parts::MAX_OPENING);
     }
 
     #[test]

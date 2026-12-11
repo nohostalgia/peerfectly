@@ -141,7 +141,7 @@ fn every_rule(rules: &INetFwRules) -> Result<Vec<INetFwRule>, String> {
 }
 
 fn text(read: windows::core::Result<BSTR>) -> String {
-    read.map(|value| value.to_string()).unwrap_or_default()
+    read.map(|value| value.display().to_string()).unwrap_or_default()
 }
 
 /// One of ours, read back: an exposure rule in our group naming a network.

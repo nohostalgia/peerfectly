@@ -60,8 +60,14 @@ impl Adapter {
         let wintun = driver::load()?;
 
         let requested = guid.map(u128::from_be_bytes);
-        let adapter = wintun::Adapter::create(&wintun, name, limits::PRODUCT, requested)
-            .map_err(|cause| Self::failed("the adapter could not be created", &cause))?;
+        // Windows' own reason, read at once: the library says only that it
+        // failed, and returns straight after the call that set it.
+        let adapter = wintun::Adapter::create(&wintun, name, limits::PRODUCT, requested).map_err(
+            |cause| {
+                let windows = io::Error::last_os_error();
+                Self::failed("the adapter could not be created", &format!("{cause} ({windows})"))
+            },
+        )?;
 
         // Set explicitly rather than left to a default. A link that carries more
         // than the transport does fails on large packets in a way that looks
@@ -99,7 +105,7 @@ impl Adapter {
     }
 
     /// Wraps an adapter failure.
-    fn failed(what: &str, cause: &wintun::Error) -> Error {
+    fn failed(what: &str, cause: &dyn core::fmt::Display) -> Error {
         Error::BringUp {
             step: Step::CreatingAdapter,
             cause: format!("{what}: {cause}"),

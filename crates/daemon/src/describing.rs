@@ -133,6 +133,9 @@ impl Directory {
             OperationBody::AdmitBatch(header) => {
                 Act::AdmitsBatch { count: header.count, label: header.label.clone() }
             }
+            OperationBody::SetPolicy(change) => Act::SetsPolicy(
+                change.leaves().iter().map(|(group, _)| group.as_str().to_owned()).collect(),
+            ),
         }
     }
 }

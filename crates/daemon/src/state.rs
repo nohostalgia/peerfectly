@@ -117,6 +117,13 @@ impl Paths {
         self.root.join("light.member")
     }
 
+    /// The policy leaves a light member holds, as the pieces a full member
+    /// handed them: proved again at every start (`policy_store`).
+    #[must_use]
+    pub fn light_policy(&self) -> PathBuf {
+        self.root.join("light.policy")
+    }
+
     /// The pieces of the batches the roster holds, beside its log.
     ///
     /// Not in the log itself: a piece is not an operation, and the log is
@@ -164,6 +171,14 @@ impl Paths {
     #[must_use]
     pub fn snapshot(&self) -> PathBuf {
         self.root.join("snapshot")
+    }
+
+    /// The siblings of the root held: valid roots lighter than it that it
+    /// does not follow, which the next root this node signs joins. Kept so a
+    /// restart before that root does not forget them.
+    #[must_use]
+    pub fn siblings(&self) -> PathBuf {
+        self.root.join("siblings")
     }
 
     /// The root the log rests on once it has been compacted.
@@ -525,6 +540,37 @@ pub fn read_snapshot(paths: &Paths) -> Option<(Vec<u8>, u64)> {
     let bytes = fs::read(paths.snapshot()).ok()?;
     let at = fs::read_to_string(paths.snapshot_at()).ok()?.trim().parse::<u64>().ok()?;
     (!bytes.is_empty()).then_some((bytes, at))
+}
+
+/// The siblings of the root held, as signed, where any are kept: each
+/// preceded by its length as a big-endian `u32`. What does not read is left
+/// out: each is checked again as any root is when it is offered.
+#[must_use]
+pub fn read_siblings(paths: &Paths) -> Vec<Vec<u8>> {
+    let Ok(bytes) = fs::read(paths.siblings()) else { return Vec::new() };
+    let mut roots = Vec::new();
+    let mut rest = bytes.as_slice();
+    while let Some((length, after)) = rest.split_first_chunk::<4>() {
+        let length = usize::try_from(u32::from_be_bytes(*length)).unwrap_or(usize::MAX);
+        let Some((root, after)) = after.split_at_checked(length) else { break };
+        roots.push(root.to_vec());
+        rest = after;
+    }
+    roots
+}
+
+/// Records the siblings of the root held, as signed.
+///
+/// # Errors
+///
+/// When the file cannot be written.
+pub fn write_siblings(paths: &Paths, roots: &[Vec<u8>]) -> Result<()> {
+    let mut bytes = Vec::new();
+    for root in roots {
+        bytes.extend_from_slice(&u32::try_from(root.len()).unwrap_or(u32::MAX).to_be_bytes());
+        bytes.extend_from_slice(root);
+    }
+    replace_file(&paths.siblings(), &bytes)
 }
 
 /// Writes `bytes` beside `path` and moves them over it.

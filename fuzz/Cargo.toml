@@ -1,7 +1,9 @@
 # Fuzz targets for every decoder of bytes from a member or a stranger (F-35):
 # what a roster operation, a root, an attestation, a roster-sync message, an
 # enrolment message, the evidence shown at a session's opening, a local
-# announcement and a binding frame are read with.
+# announcement, a binding frame, a light member's lookup messages, the
+# pieces of policy leaves it takes, and a root read as a stream in pieces are
+# read with.
 #
 # A workspace of its own, on the nightly toolchain pinned in
 # fuzz/rust-toolchain.toml: cargo-fuzz needs nightly, and nothing shipped is
@@ -27,6 +29,7 @@ roster-sync = { path = "../crates/roster-sync" }
 enrollment = { path = "../crates/enrollment" }
 local-discovery = { path = "../crates/local-discovery" }
 transport-wire = { path = "../crates/transport-wire" }
+light-node = { path = "../crates/light-node" }
 
 [[bin]]
 name = "roster_operation"
@@ -80,6 +83,27 @@ bench = false
 [[bin]]
 name = "wire_frame"
 path = "fuzz_targets/wire_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lookup_message"
+path = "fuzz_targets/lookup_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy_piece"
+path = "fuzz_targets/policy_piece.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "root_stream"
+path = "fuzz_targets/root_stream.rs"
 test = false
 doc = false
 bench = false

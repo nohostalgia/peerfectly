@@ -48,7 +48,13 @@ pub const MAX_CAPABILITY_LEN: usize = 128;
 /// which a light member holds and sends at every session, small.
 pub const MAX_GROUPS_PER_DEVICE: usize = 16;
 
-/// Maximum length in bytes of an access group's name.
+/// Maximum number of access groups a light member belongs to.
+///
+/// A light member holds the policy leaf of each of its groups, compiled within
+/// its budget (`access-control`): fewer groups, fewer leaves to fetch and keep.
+pub const MAX_GROUPS_PER_LIGHT: usize = 4;
+
+/// Maximum length in bytes of an access group's name, `key:value` included.
 pub const MAX_GROUP_LEN: usize = 32;
 
 /// Maximum number of anchors a network lists.
@@ -57,8 +63,20 @@ pub const MAX_GROUP_LEN: usize = 32;
 /// and fetches the list's leaf with a proof: the bound keeps that leaf small.
 pub const MAX_ANCHORS: usize = 32;
 
-/// Maximum number of rules in a network's access policy.
-pub const MAX_POLICY_RULES: usize = 256;
+/// Maximum number of entries in one policy leaf: who may open towards one
+/// destination group.
+pub const MAX_POLICY_ENTRIES: usize = 256;
+
+/// Maximum number of keys one policy entry asks the two ends to share.
+pub const MAX_SAME_KEYS: usize = 4;
+
+/// Maximum number of port ranges in one policy entry.
+pub const MAX_PORT_RANGES: usize = 16;
+
+/// Maximum number of policy leaves a network holds: destination groups with an
+/// entry. Not a design limit but a bound on what decoding reads at once; each
+/// device needs only the leaves of its own groups.
+pub const MAX_POLICY_LEAVES: usize = 65_536;
 
 /// Maximum number of entries one batch admission declares.
 ///
@@ -198,6 +216,118 @@ pub const MAX_SNAPSHOT_SIZE: usize = 64 * 1024;
 /// state field could not fit through it.
 pub const MAX_ATTESTATION_SIZE: usize = 4 * 1024;
 
+/// Maximum size in bytes of a root's head: its signature, its length, and its
+/// body with `delta`'s entries left out (`crate::stream`).
+///
+/// Not a limit of its own but what the limits above leave room for, every
+/// field at its longest and every map key at [`MAX_MAP_KEY_LEN`]: what a light
+/// member reading a root in pieces holds at once besides one piece. A head
+/// over it is refused. A board takes less, by the room it gives a head, and
+/// a real head is a few hundred bytes plus its proof.
+pub const MAX_ROOT_HEAD: usize = SIGNATURE_LEN + 2 + head::BODY;
+
+/// The longest each part of a root's head may be, as [`MAX_ROOT_HEAD`] adds
+/// them up. Every map key is counted at the longest a key may be.
+mod head {
+    use super::{
+        ID_LEN, MAX_CAPABILITIES, MAX_CAPABILITY_LEN, MAX_GROUP_LEN, MAX_GROUPS_PER_DEVICE,
+        MAX_KEYS_PER_DEVICE, MAX_MAP_KEY_LEN, MAX_NAME_LEN, MAX_OPERATIONS, MAX_PUBLIC_KEY_LEN,
+        MAX_SNAPSHOT_HEADS,
+    };
+
+    /// The bytes of a CBOR header carrying `n`.
+    const fn header(n: usize) -> usize {
+        if n < 24 {
+            1
+        } else if n < 256 {
+            2
+        } else if n < 65_536 {
+            3
+        } else {
+            5
+        }
+    }
+
+    /// A byte or text string of `n` bytes, its header included.
+    const fn string(n: usize) -> usize {
+        header(n).saturating_add(n)
+    }
+
+    /// A map key, or a short name a map value holds (an algorithm, a role).
+    const KEY: usize = string(MAX_MAP_KEY_LEN);
+    /// An unsigned integer at its longest.
+    const UINT: usize = 9;
+    /// A 32-byte hash or id.
+    const HASH: usize = string(ID_LEN);
+    /// The levels a Merkle key has, and so the most siblings a proof carries.
+    const KEY_BITS: usize = ID_LEN * 8;
+
+    /// A key entry: algorithm, value, purpose.
+    const KEY_ENTRY: usize = 1 + 3 * KEY + KEY + string(MAX_PUBLIC_KEY_LEN) + KEY;
+    /// A device record: id, keys, name, role, the operation that added it,
+    /// capabilities.
+    const RECORD: usize = 1
+        + 6 * KEY
+        + HASH
+        + header(MAX_KEYS_PER_DEVICE)
+        + MAX_KEYS_PER_DEVICE * KEY_ENTRY
+        + string(MAX_NAME_LEN)
+        + KEY
+        + HASH
+        + header(MAX_CAPABILITIES)
+        + MAX_CAPABILITIES * string(MAX_CAPABILITY_LEN);
+    /// A device's settings: an IPv4 offset, a mode, a relay key, groups.
+    const SETTINGS: usize = 1
+        + 4 * KEY
+        + string(4)
+        + KEY
+        + string(32)
+        + header(MAX_GROUPS_PER_DEVICE)
+        + MAX_GROUPS_PER_DEVICE * string(MAX_GROUP_LEN);
+    /// A device's leaf.
+    const LEAF: usize = 1 + 2 * KEY + RECORD + SETTINGS;
+    /// A Merkle proof: its bitmap, its depth, and a sibling at every level.
+    const TREE_PROOF: usize =
+        1 + 3 * KEY + string(KEY_BITS / 8) + UINT + header(KEY_BITS) + KEY_BITS * HASH;
+    /// A leaf's proof, and the parameters' root beside it.
+    const MEMBERSHIP_PROOF: usize = 1 + 2 * KEY + TREE_PROOF + HASH;
+    /// The founder's two keys.
+    const FOUNDER_KEYS: usize = 1 + 2 * KEY + 2 * HASH;
+    /// The founder's proof: the devices' root and the parameter's proof.
+    const FOUNDER_PROOF: usize = 1 + 2 * KEY + HASH + TREE_PROOF;
+    /// The larger of an admin's leaf and proof, and the founder's.
+    const SIGNED_BY: usize = if LEAF + MEMBERSHIP_PROOF > FOUNDER_KEYS + FOUNDER_PROOF {
+        LEAF + MEMBERSHIP_PROOF
+    } else {
+        FOUNDER_KEYS + FOUNDER_PROOF
+    };
+    /// The signer: which kind, then the two maps' keys and what they hold.
+    const SIGNER: usize = 1 + KEY + 1 + 2 * KEY + SIGNED_BY;
+    /// A list of hashes as long as a root's lists may be.
+    const HASHES: usize = header(MAX_SNAPSHOT_HEADS) + MAX_SNAPSHOT_HEADS * HASH;
+
+    /// A root's body with `delta`'s entries left out: the map, its nine keys,
+    /// `root`, `delta`'s header, `heads`, `author`, `depths`, the signer,
+    /// `network`, `previous` and `generation`.
+    pub(super) const BODY: usize = 1
+        + 9 * KEY
+        + HASH
+        + header(MAX_OPERATIONS)
+        + HASHES
+        + HASH
+        + header(MAX_SNAPSHOT_HEADS)
+        + MAX_SNAPSHOT_HEADS * UINT
+        + SIGNER
+        + HASH
+        + HASHES
+        + UINT;
+}
+
+const _: () = assert!(
+    MAX_ROOT_HEAD < MAX_SNAPSHOT_SIZE && MAX_ROOT_HEAD <= u16::MAX as usize,
+    "a head is smaller than a root may be, and its length fits the stream's two bytes"
+);
+
 /// The `snapshot_window` a newly founded network carries, in seconds.
 ///
 /// Seven days. It was thirty because the only device that could date a roster on
@@ -228,7 +358,7 @@ mod tests {
         assert_eq!(MAX_GROUPS_PER_DEVICE, 16);
         assert_eq!(MAX_GROUP_LEN, 32);
         assert_eq!(MAX_ANCHORS, 32);
-        assert_eq!(MAX_POLICY_RULES, 256);
+        assert_eq!(MAX_POLICY_ENTRIES, 256);
         assert_eq!(MAX_BATCH_ENTRIES, 65_536);
         assert_eq!(MAX_BATCH_LABEL_LEN, 64);
         assert_eq!(MAX_STATE_PIECE_SIZE, 65_536);

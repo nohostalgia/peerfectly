@@ -128,3 +128,56 @@ fn a_hundred_thousand_devices_arrive_in_pieces_within_the_limits() {
     let received = sent(&state);
     assert_eq!(received.root(), state.root());
 }
+
+/// `state` with a policy of `count` destination groups.
+fn with_policy(mut state: RosterState, count: u32) -> RosterState {
+    let leaves = (0..count)
+        .map(|index| {
+            let entry = roster::policy::Entry::new(
+                roster::policy::Source::parse("role:sensore").unwrap(),
+                vec!["site".to_owned()],
+                vec!["tcp 1883".parse().unwrap(), "udp 5000-5010".parse().unwrap()],
+            )
+            .unwrap();
+            (
+                Group::new(format!("role:dest-{index}")).unwrap(),
+                roster::policy::PolicyLeaf::new(vec![entry]).unwrap(),
+            )
+        })
+        .collect();
+    state.params.policy = roster::policy::Policy::of(leaves);
+    state
+}
+
+#[test]
+fn a_state_with_a_policy_arrives_whole() {
+    let state = with_policy(state_of(500), 300);
+    let received = sent(&state);
+    assert_eq!(received.root(), state.root());
+    assert_eq!(received.to_bytes(), state.to_bytes(), "the leaves, not just their root");
+    assert_eq!(
+        received.params.policy.as_ref().and_then(|policy| policy.leaves()).map(BTreeMap::len),
+        Some(300)
+    );
+}
+
+#[test]
+fn a_policy_withheld_or_altered_is_found_out() {
+    let state = with_policy(state_of(50), 3);
+    // The parameters name the policy's root; leaves that do not make it, or
+    // none, are refused at the end.
+    let altered = with_policy(state_of(50), 2);
+    let mut assembler = StateAssembler::new(state.network, state.root(), state.devices.len());
+    for piece in &pieces_of(&altered) {
+        assembler.add(piece).unwrap();
+    }
+    assert!(assembler.finish().is_err(), "another policy makes another root");
+
+    let mut withheld = state.clone();
+    withheld.params.policy = state.params.policy.as_ref().map(roster::policy::Policy::pruned);
+    let mut assembler = StateAssembler::new(state.network, state.root(), state.devices.len());
+    for piece in &pieces_of(&withheld) {
+        assembler.add(piece).unwrap();
+    }
+    assert!(assembler.finish().is_err(), "a root with no leaves is not a state");
+}

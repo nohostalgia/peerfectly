@@ -212,7 +212,8 @@ impl fmt::Display for Error {
                 f.write_str("the peer does not accept packets: it may be running an older build")
             }
             Self::IncompatibleVersion => f.write_str(
-                "the peer runs another version of peerfectly: update both devices to the same                  release",
+                "the peer runs another version of peerfectly: update both devices to the same \
+                 release",
             ),
             Self::Roster(inner) => write!(f, "roster: {inner}"),
             Self::Identity(inner) => write!(f, "identity: {inner}"),

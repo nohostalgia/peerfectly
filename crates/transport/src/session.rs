@@ -187,11 +187,11 @@ pub trait Transport: Send + Sync {
 
     /// Hands a node holding a roster what to answer a peer that cannot place
     /// the root this node rests on: the roots taken after the one the peer
-    /// names, as `roots` gives them.
+    /// names, and the pieces of each, as `roots` gives them.
     ///
     /// The default ignores it, which is right for a transport whose peers all
     /// hold a roster.
-    fn serve_roots(&self, _roots: RootsAfter) {}
+    fn serve_roots(&self, _roots: RootsServed) {}
 
     /// Hands a node holding no roster how to catch up while a session opens,
     /// when the root a peer's evidence rests on is one it cannot place.
@@ -249,39 +249,88 @@ pub struct Revoked {
 /// What receives a notice's bytes ([`Transport::on_notice`]).
 pub type NoticeHandler = std::sync::Arc<dyn Fn(Vec<u8>) + Send + Sync>;
 
-/// The roots a node holding a roster took after the one named, as the bytes
-/// [`CatchingUp::take`] reads, in no more than the bytes given: what the
-/// asking peer takes in one answer.
+/// The roots a node holding a roster took after the one named, in no more than
+/// the bytes given — what the asking peer takes in one answer — for a session
+/// of the protocol version given: in version 5 by their names, which
+/// [`CatchingUp::begin`] reads; in version 4 whole.
 pub type RootsAfter = std::sync::Arc<
     dyn Fn(
             [u8; 32],
+            usize,
+            u8,
+        ) -> core::pin::Pin<Box<dyn core::future::Future<Output = Vec<u8>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// A piece of the stream of a root a node holding a roster holds
+/// (`roster::stream`), by the stream's id, from the byte given, in no more
+/// than the bytes given; empty where it does not hold that root.
+pub type RootPiece = std::sync::Arc<
+    dyn Fn(
+            [u8; 32],
+            u32,
             usize,
         ) -> core::pin::Pin<Box<dyn core::future::Future<Output = Vec<u8>> + Send>>
         + Send
         + Sync,
 >;
 
+/// What a node holding a roster serves a peer catching up while a session
+/// opens ([`Transport::serve_roots`]).
+#[derive(Clone)]
+pub struct RootsServed {
+    /// The roots after the one named.
+    pub after: RootsAfter,
+    /// A piece of one of them.
+    pub piece: RootPiece,
+}
+
 /// How a node holding no roster catches up while a session opens.
 ///
-/// Nothing a peer sends is believed for being sent: every root taken is
-/// verified against the one before it, and the peer's evidence is judged
-/// again only afterwards.
+/// Nothing a peer sends is believed for being sent: every root is read in
+/// pieces and its signature verified over every byte (`roster::stream`),
+/// each taken as any root is, and the peer's evidence is judged again only
+/// afterwards.
 #[derive(Clone)]
 pub struct CatchingUp {
     /// For evidence resting on a root this node cannot place, the root to
     /// ask after: its own current one. `None` where the root is placed, or
     /// the evidence is not worth asking about.
     pub behind: Behind,
-    /// Takes the roots a peer sent, for the evidence it showed. Whether
-    /// anything was taken.
-    pub take: TakeRoots,
+    /// Starts reading the roots a peer named, for the evidence it showed.
+    pub begin: BeginCatching,
 }
 
 /// [`CatchingUp::behind`].
 pub type Behind = std::sync::Arc<dyn Fn(&[u8]) -> Option<[u8; 32]> + Send + Sync>;
 
-/// [`CatchingUp::take`].
-pub type TakeRoots = std::sync::Arc<dyn Fn(&[u8], &[u8]) -> bool + Send + Sync>;
+/// [`CatchingUp::begin`]: the evidence, and the roots named.
+pub type BeginCatching =
+    std::sync::Arc<dyn Fn(&[u8], &[u8]) -> Box<dyn RootCatching> + Send + Sync>;
+
+/// Roots being read in pieces, as a session opens.
+pub trait RootCatching: Send {
+    /// What to ask first.
+    fn next(&mut self) -> CatchStep;
+    /// A piece asked for, as the peer answered it: empty where it no longer
+    /// holds the root. What to ask next.
+    fn piece(&mut self, bytes: &[u8]) -> CatchStep;
+}
+
+/// What a [`RootCatching`] asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatchStep {
+    /// A piece of the stream `stream`, from `at` on.
+    Ask {
+        /// The stream's id.
+        stream: [u8; 32],
+        /// The first byte asked for.
+        at: u32,
+    },
+    /// Every root named was read: judge the evidence again.
+    Done,
+}
 
 /// How a session's bytes travel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,6 +385,27 @@ pub trait Session: Send + Sync {
     ///
     /// Reports the close rather than waiting forever once the session has ended.
     async fn recv_packet(&self) -> Result<Vec<u8>>;
+
+    /// The version of the session protocol this session was opened in
+    /// (`transport_wire::frame`): what a node holding a roster hands a peer
+    /// holding none follows it. The default is the current one.
+    fn version(&self) -> u8 {
+        transport_wire::frame::VERSION
+    }
+
+    /// The largest payload the peer takes in one, as it declared: nothing
+    /// larger is sent it. The default is the largest a payload may be.
+    fn peer_payload(&self) -> usize {
+        crate::limits::MAX_PAYLOAD
+    }
+
+    /// The largest payload the peer takes in one message, not put back
+    /// together from parts: what a piece of a root is cut to, so that a board
+    /// reads it where it lands (`light-streaming` D6). The default is
+    /// [`Self::peer_payload`].
+    fn peer_message_payload(&self) -> usize {
+        self.peer_payload()
+    }
 
     /// Closes the session.
     ///

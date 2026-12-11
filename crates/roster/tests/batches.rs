@@ -520,3 +520,25 @@ fn largest(tag: u8) -> BatchHeader {
     )
     .unwrap()
 }
+
+/// Found on a C3 (`access-control` D16): a lot's capabilities reached the
+/// header but not the records its devices are held by, so a board admitted
+/// with its room read as having declared none.
+#[test]
+fn a_lots_capabilities_are_in_every_record_it_admits() {
+    let (entries, header) = lot(10);
+    let room = roster::policy::room_capability(32_672).unwrap();
+    let header = header.with_capabilities(vec![room]).unwrap();
+    let mut history = founded();
+    history.op("batch", 1, &["admin2"], OperationBody::AdmitBatch(header));
+    let batch = history.id("batch");
+    let mut roster = loaded(&history);
+    for piece in pieces_of(&batch, &entries).unwrap() {
+        let _ = roster.offer_piece(&piece);
+    }
+    let state = roster.state().unwrap();
+    for entry in &entries {
+        let record = state.devices.get(&entry.device_id().unwrap()).unwrap();
+        assert_eq!(roster::policy::policy_room(&record.capabilities), 32_672);
+    }
+}

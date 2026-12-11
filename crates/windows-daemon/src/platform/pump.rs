@@ -18,6 +18,10 @@
 //! documented Win32 calls are a smaller thing to review — and a smaller thing to
 //! run elevated — than a windowing toolkit imported for an icon.
 //!
+//! And one window of the program's own, never shown, through which Windows
+//! asks it to close: an installer replacing it, or the session ending
+//! ([`listen_for_closing`]).
+//!
 //! # What is not tested here
 //!
 //! A message loop needs a message queue and a desktop session. `VERIFICATION.md`
@@ -26,15 +30,23 @@
 
 #![allow(
     unsafe_code,
-    reason = "a Win32 message loop has no safe wrapper outside a windowing toolkit; the unsafe \
-              surface is three calls, and none of them touches this daemon's own state"
+    reason = "a Win32 message loop, and a window to be asked to close through, have no safe \
+              wrapper outside a windowing toolkit; none of these calls touches this daemon's own \
+              state"
 )]
 
 use core::mem;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Recovery::{
+    RESTART_NO_CRASH, RESTART_NO_HANG, RESTART_NO_REBOOT, RegisterApplicationRestart,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+    RegisterClassExW, TranslateMessage, WM_CLOSE, WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSEXW,
 };
 
 /// How long to wait when the queue is empty.
@@ -74,15 +86,105 @@ pub fn drain() -> usize {
     }
 }
 
-/// Pumps messages until the caller says to stop.
+/// Pumps messages until the caller says to stop, or Windows asks the program
+/// to close ([`listen_for_closing`]).
 ///
 /// Blocking, and meant for the thread that owns the tray icon. Everything else
 /// in this daemon runs on the async runtime's own threads.
 pub fn run_until(stop: impl Fn() -> bool) {
-    while !stop() {
+    while !stop() && !CLOSING.load(Ordering::SeqCst) {
         if drain() == 0 {
             std::thread::sleep(IDLE);
         }
+    }
+}
+
+/// Whether Windows asked this program to close.
+static CLOSING: AtomicBool = AtomicBool::new(false);
+
+/// The class of the window Windows asks through.
+const CLOSING_CLASS: &str = "peerfectly-tray-closing";
+
+/// Lets Windows close this program, and open it again after an upgrade.
+///
+/// An installer replacing the program asks every top-level window of the
+/// process to close, through the end-session messages and then `WM_CLOSE`, and
+/// waits for the process to go. The icon's own window belongs to `tray-icon`,
+/// which closes the window and leaves the process running: the installer gave
+/// up, and asked the person to close the icon by hand. This window is the
+/// program's own, never shown, and stops the pump when asked.
+///
+/// Registered for restart only after an update, not after a crash, a hang or a
+/// reboot: the installer opens it again once the new program is in place.
+///
+/// Best effort, said as whether the window exists: a tray that cannot hear the
+/// question runs as before, and is closed by hand.
+pub fn listen_for_closing() -> bool {
+    let class: Vec<u16> = CLOSING_CLASS.encode_utf16().chain(core::iter::once(0)).collect();
+    // SAFETY: a null module name asks for this program's own module, which
+    // lives as long as the process.
+    let instance = unsafe { GetModuleHandleW(core::ptr::null()) };
+    let description = WNDCLASSEXW {
+        cbSize: u32::try_from(mem::size_of::<WNDCLASSEXW>()).unwrap_or(u32::MAX),
+        lpfnWndProc: Some(asked),
+        hInstance: instance,
+        lpszClassName: class.as_ptr(),
+        ..WNDCLASSEXW::default()
+    };
+    // SAFETY: `description` is a whole `WNDCLASSEXW` whose class name is a
+    // null-terminated wide string, alive for the call; Windows copies it.
+    if unsafe { RegisterClassExW(&raw const description) } == 0 {
+        return false;
+    }
+    // SAFETY: the class was registered above; no parent, so the window is
+    // top-level, which is what an installer asks. Never shown: no style makes
+    // it visible, and nothing calls `ShowWindow`.
+    let window = unsafe {
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            class.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            instance,
+            core::ptr::null(),
+        )
+    };
+    if window.is_null() {
+        return false;
+    }
+    // SAFETY: no command line, so the program is opened again as it was.
+    let _registered = unsafe {
+        RegisterApplicationRestart(
+            core::ptr::null(),
+            RESTART_NO_CRASH | RESTART_NO_HANG | RESTART_NO_REBOOT,
+        )
+    };
+    true
+}
+
+/// The window's answers: yes to ending, and the pump stopped once it is asked
+/// to close or the session ends. Everything else is Windows' default.
+unsafe extern "system" fn asked(window: HWND, message: u32, wide: WPARAM, long: LPARAM) -> LRESULT {
+    match message {
+        WM_QUERYENDSESSION => 1,
+        WM_ENDSESSION => {
+            if wide != 0 {
+                CLOSING.store(true, Ordering::SeqCst);
+            }
+            0
+        }
+        WM_CLOSE => {
+            CLOSING.store(true, Ordering::SeqCst);
+            0
+        }
+        // SAFETY: the arguments Windows passed, handed back unchanged.
+        _ => unsafe { DefWindowProcW(window, message, wide, long) },
     }
 }
 

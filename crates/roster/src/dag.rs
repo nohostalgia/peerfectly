@@ -448,7 +448,8 @@ impl Dag {
                 )
             }
             None => crate::members::Layer::new(id, header.mode, header.groups.clone(), entries),
-        };
+        }
+        .with_capabilities(header.capabilities.clone());
         self.insert(operation)?;
         self.batch_entries.insert(id, crate::sync::Arc::new(layer));
         Ok(())
@@ -797,7 +798,8 @@ impl Dag {
             OperationBody::CreateNetwork { .. }
             | OperationBody::AddDevice(_)
             | OperationBody::SetNetwork(_)
-            | OperationBody::AdmitBatch(_) => None,
+            | OperationBody::AdmitBatch(_)
+            | OperationBody::SetPolicy(_) => None,
         }
     }
 }

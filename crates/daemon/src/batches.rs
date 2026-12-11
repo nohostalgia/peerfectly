@@ -89,7 +89,8 @@ pub(crate) fn prepared(
         let range = state.params.ipv4_range();
         let first = state.free_offsets(count).ok_or_else(|| {
             format!(
-                "the network's block, {range}, has no {count} consecutive free addresses. Grow                  the block, or admit these devices IPv6 only (--ipv6-only)"
+                "the network's block, {range}, has no {count} consecutive free addresses. Grow \
+                 the block, or admit these devices IPv6 only (--ipv6-only)"
             )
         })?;
         let run = OffsetRun::new(first, count).map_err(|cause| cause.to_string())?;
@@ -101,6 +102,16 @@ pub(crate) fn prepared(
 
     let header = BatchHeader::for_entries(&entries, mode, groups, offsets, label)
         .map_err(|cause| cause.to_string())?;
+    // The room the lot declares: the least its boards said, since one board
+    // understating it is only refused more (`access-control` D16). A board
+    // that said nothing keeps none, and the lot declares none.
+    let room = devices.iter().map(|device| device.policy_room.unwrap_or(0)).min().unwrap_or(0);
+    let header = match usize::try_from(room) {
+        Ok(room) if room > 0 => roster::policy::room_capability(room)
+            .and_then(|capability| header.with_capabilities(vec![capability]))
+            .map_err(|cause| cause.to_string())?,
+        _ => header,
+    };
     Ok((header, entries))
 }
 
@@ -173,6 +184,7 @@ mod tests {
             signing: hex_of(KeyPurpose::Signing),
             transport: hex_of(KeyPurpose::Transport),
             attestation: hex_of(KeyPurpose::Attestation),
+            policy_room: Some(32_768),
         }
     }
 
@@ -236,6 +248,23 @@ mod tests {
         assert!(ids.is_sorted(), "which is device order");
         assert!(skipped_lines(&state(), &header, &entries).is_empty());
         assert_eq!(addresses_of(&state().params.ipv4_range(), &run), "100.64.0.2 to 100.64.0.6");
+    }
+
+    /// A lot declares the room its boards said, the least of them; a board
+    /// that said nothing makes the lot declare none (`access-control` D16).
+    #[test]
+    fn a_lot_declares_the_least_room_its_boards_said() {
+        let room =
+            |header: &roster::batch::BatchHeader| roster::policy::policy_room(&header.capabilities);
+        let mut devices: Vec<BatchDevice> = (0..3).map(|n| device(&format!("board-{n}"))).collect();
+        let (header, _) = prepared(&state(), &devices, &wanted(true)).unwrap();
+        assert_eq!(room(&header), 32_768);
+        devices.get_mut(1).unwrap().policy_room = Some(16_384);
+        let (header, _) = prepared(&state(), &devices, &wanted(true)).unwrap();
+        assert_eq!(room(&header), 16_384, "the least");
+        devices.get_mut(2).unwrap().policy_room = None;
+        let (header, _) = prepared(&state(), &devices, &wanted(true)).unwrap();
+        assert!(header.capabilities.is_empty(), "one said nothing: none");
     }
 
     #[test]

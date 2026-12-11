@@ -11,6 +11,7 @@
 
 extern crate alloc;
 
+pub mod catching;
 pub mod channel;
 pub mod engine;
 pub mod lookup;

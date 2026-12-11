@@ -142,6 +142,20 @@ pub fn body_of(op_type: OperationType) -> OperationBody {
             )
             .expect("a header"),
         ),
+        OperationType::SetPolicy => OperationBody::SetPolicy(roster::policy::PolicyChange::one(
+            roster::leaf::Group::new("role:controller").expect("a group"),
+            Some(
+                roster::policy::PolicyLeaf::new(vec![
+                    roster::policy::Entry::new(
+                        roster::policy::Source::Everyone,
+                        vec![],
+                        vec!["tcp 1883".parse().expect("a range")],
+                    )
+                    .expect("an entry"),
+                ])
+                .expect("a leaf"),
+            ),
+        )),
     }
 }
 

@@ -207,6 +207,116 @@ impl PublicKey {
         }
         key.verify(message, &sig).map_err(|_| Error::SignatureInvalid)
     }
+
+    /// A check of `signature` over a message given in pieces, in order, that
+    /// answers what [`Self::verify`] answers of the whole: for a root read in
+    /// pieces by a member that never holds it whole (`crate::stream`).
+    ///
+    /// Ed25519 goes through `ed25519-dalek`'s stream verifier, which skips two
+    /// of the checks `verify_strict` makes. They are made here, before a byte
+    /// is taken, as `verify_strict` makes them:
+    /// - `R` decompresses, and is not of small order;
+    /// - the key is not of small order (also refused by [`Self::new`]).
+    ///
+    /// The third, `s` canonically reduced, the stream verifier makes itself as
+    /// it reads the signature. P-256 is signed over the SHA-256 digest of the
+    /// message, which is taken in pieces as well as whole; high `s` is refused
+    /// as [`Self::verify`] refuses it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::SignatureEncoding`] for a signature that cannot be one;
+    /// [`Error::SignatureInvalid`] for one that cannot verify whatever the
+    /// message; [`Error::InvalidKey`] for a key that cannot verify anything.
+    pub fn verify_stream(&self, signature: &[u8; limits::SIGNATURE_LEN]) -> Result<StreamCheck> {
+        match self.alg {
+            Algorithm::Ed25519 => {
+                let key_bytes: [u8; 32] =
+                    self.value.as_slice().try_into().map_err(|_| Error::InvalidKey)?;
+                let key = ed25519_dalek::VerifyingKey::from_bytes(&key_bytes)
+                    .map_err(|_| Error::InvalidKey)?;
+                if key.is_weak() {
+                    return Err(Error::InvalidKey);
+                }
+                let sig = ed25519_dalek::Signature::from_bytes(signature);
+                // `R` read as a point: what `verify_strict` decompresses and
+                // holds to be of more than small order.
+                let r_point = ed25519_dalek::VerifyingKey::from_bytes(sig.r_bytes())
+                    .map_err(|_| Error::SignatureInvalid)?;
+                if r_point.is_weak() {
+                    return Err(Error::SignatureInvalid);
+                }
+                // Refuses a non-reduced `s`, as `verify_strict` does.
+                let verifier = key.verify_stream(&sig).map_err(|_| Error::SignatureInvalid)?;
+                Ok(StreamCheck(Check::Ed25519(Box::new(verifier))))
+            }
+            Algorithm::P256 => {
+                let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(&self.value)
+                    .map_err(|_| Error::InvalidKey)?;
+                let sig = p256::ecdsa::Signature::from_slice(signature)
+                    .map_err(|_| Error::SignatureEncoding)?;
+                if sig.normalize_s() != sig {
+                    return Err(Error::SignatureEncoding);
+                }
+                Ok(StreamCheck(Check::P256(Box::new((
+                    key,
+                    sig,
+                    <sha2::Sha256 as sha2::Digest>::new(),
+                )))))
+            }
+        }
+    }
+}
+
+/// A signature being checked over a message that comes in pieces
+/// ([`PublicKey::verify_stream`]): every piece taken in order, then
+/// [`Self::finish`].
+pub struct StreamCheck(Check);
+
+/// The check of each algorithm.
+enum Check {
+    /// Ed25519's stream verifier, `R` and the key already checked.
+    Ed25519(Box<ed25519_dalek::StreamVerifier>),
+    /// The key, the signature, and the digest of what came so far.
+    P256(Box<(p256::ecdsa::VerifyingKey, p256::ecdsa::Signature, sha2::Sha256)>),
+}
+
+impl core::fmt::Debug for StreamCheck {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str(match self.0 {
+            Check::Ed25519(_) => "StreamCheck(ed25519)",
+            Check::P256(_) => "StreamCheck(p256)",
+        })
+    }
+}
+
+impl StreamCheck {
+    /// Takes the next piece of the message.
+    pub fn update(&mut self, piece: &[u8]) {
+        match &mut self.0 {
+            Check::Ed25519(verifier) => verifier.update(piece),
+            Check::P256(check) => sha2::Digest::update(&mut check.2, piece),
+        }
+    }
+
+    /// Whether the signature holds over everything taken.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::SignatureInvalid`] when it does not.
+    pub fn finish(self) -> Result<()> {
+        match self.0 {
+            Check::Ed25519(verifier) => {
+                verifier.finalize_and_verify().map_err(|_| Error::SignatureInvalid)
+            }
+            Check::P256(check) => {
+                use p256::ecdsa::signature::hazmat::PrehashVerifier as _;
+                let (key, sig, digest) = *check;
+                let prehash = sha2::Digest::finalize(digest);
+                key.verify_prehash(&prehash, &sig).map_err(|_| Error::SignatureInvalid)
+            }
+        }
+    }
 }
 
 /// Produces roster signatures.

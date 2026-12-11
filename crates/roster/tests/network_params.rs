@@ -424,9 +424,6 @@ fn a_range_can_be_removed_again() {
 /// both changes stand, because a change sets only the leaves it differs in.
 #[test]
 fn concurrent_changes_to_different_parameters_both_stand() {
-    use roster::leaf::Group;
-    use roster::parameters::Rule;
-
     let mut history = History::new();
     history.genesis_with("g", 1, device(1, "phone", Role::Admin), params_with_relay(RELAY));
     history.founder_op("admin2", &["g"], OperationBody::AddDevice(device(2, "pc", Role::Admin)));
@@ -435,10 +432,9 @@ fn concurrent_changes_to_different_parameters_both_stand() {
     with_anchors.anchors = vec![device_id(2)];
     history.op("anchors", 1, &["admin2"], OperationBody::SetNetwork(with_anchors));
 
-    let mut with_policy = params_with_relay(RELAY);
-    with_policy.policy =
-        vec![Rule { from: Group::new("sensori").unwrap(), to: Group::new("controller").unwrap() }];
-    history.op("policy", 2, &["admin2"], OperationBody::SetNetwork(with_policy));
+    let mut with_window = params_with_relay(RELAY);
+    with_window.snapshot_window = 86_400;
+    history.op("window", 2, &["admin2"], OperationBody::SetNetwork(with_window));
 
     let mut roster = Roster::new();
     for entry in history.entries() {
@@ -446,7 +442,7 @@ fn concurrent_changes_to_different_parameters_both_stand() {
     }
     let state = roster.state().unwrap();
     assert_eq!(state.params.anchors, vec![device_id(2)], "the anchors stand");
-    assert_eq!(state.params.policy.len(), 1, "and so does the policy");
+    assert_eq!(state.params.snapshot_window, 86_400, "and so does the window");
     assert_eq!(state.params.relay.as_deref(), Some(RELAY), "and nothing else moved");
 
     // The same in the other order of arrival.

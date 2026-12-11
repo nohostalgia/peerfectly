@@ -39,9 +39,10 @@ pub struct Live {
     /// What the far end showed of its membership, for a node holding no roster
     /// to judge it by again when what it believes changes.
     evidence: std::sync::Mutex<Vec<u8>>,
-    /// Whether the far end opened it: the sessions this node accepted are the
-    /// ones its access policy decides.
+    /// Whether the far end opened it.
     inbound: std::sync::atomic::AtomicBool,
+    /// The version of the session protocol it was opened in.
+    version: std::sync::atomic::AtomicU8,
     /// The same peer, as convesso authenticates it.
     pub peer: PeerId,
     /// And as convesso dials it.
@@ -79,6 +80,7 @@ impl Live {
             id,
             device: std::sync::RwLock::new(device),
             evidence: std::sync::Mutex::new(Vec::new()),
+            version: std::sync::atomic::AtomicU8::new(transport_wire::frame::VERSION),
             inbound: std::sync::atomic::AtomicBool::new(false),
             peer: address.peer_id(),
             address,
@@ -107,6 +109,16 @@ impl Live {
     /// Marks this session as opened by the far end.
     pub fn set_inbound(&self) {
         self.inbound.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Records the version of the session protocol it was opened in.
+    pub fn set_version(&self, version: u8) {
+        self.version.store(version, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The version of the session protocol it was opened in.
+    pub fn version(&self) -> u8 {
+        self.version.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// What the far end showed of its membership.
@@ -202,6 +214,28 @@ fn sending_failed(error: &NodeError) -> Error {
 impl Session for SessionHandle {
     fn peer(&self) -> DeviceId {
         self.0.device()
+    }
+
+    fn version(&self) -> u8 {
+        self.0.version()
+    }
+
+    fn peer_payload(&self) -> usize {
+        self.0
+            .wire
+            .limits(&self.0.peer)
+            .frame_len()
+            .saturating_sub(crate::frame::PAYLOAD_HEADER)
+            .min(limits::MAX_PAYLOAD)
+    }
+
+    fn peer_message_payload(&self) -> usize {
+        let declared = self.0.wire.limits(&self.0.peer);
+        declared
+            .message_len()
+            .min(declared.frame_len())
+            .saturating_sub(crate::frame::PAYLOAD_HEADER)
+            .min(limits::MAX_PAYLOAD)
     }
 
     async fn send(&self, payload: &[u8]) -> Result<()> {

@@ -14,6 +14,10 @@
 //! frame of an unknown kind is. And from a peer it does not yet speak to, a
 //! receiver puts back together no frame larger than [`MAX_OPENING`]: an `OPEN`
 //! of the largest size and nothing else, so a stranger makes it hold little.
+//!
+//! A frame being put back together grows by each piece, allocated fallibly. A
+//! frame the receiver's memory cannot hold is dropped as one too large is: a
+//! board short of memory loses that frame, never its run.
 
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
@@ -141,7 +145,11 @@ impl Joiner {
         };
         let held = self.assembling.get_mut(at)?;
         if let Some(bytes) = &mut held.bytes {
-            if bytes.len().saturating_add(piece.len()) > largest {
+            // Grown by what arrived, not doubled, and fallibly: a board that
+            // cannot hold a frame drops it and goes on (`access-control` D16).
+            if bytes.len().saturating_add(piece.len()) > largest
+                || bytes.try_reserve_exact(piece.len()).is_err()
+            {
                 held.bytes = None;
             } else {
                 bytes.extend_from_slice(piece);
@@ -244,6 +252,16 @@ mod tests {
         let mut messages = split(large, 1, 2_048);
         messages.extend(split(small.clone(), 2, 2_048));
         assert_eq!(joined(&messages, 5_000), vec![small]);
+    }
+
+    /// Found on a C3: grown by doubling, a frame of a little over 8 KB asked
+    /// for 16 KB at once, beside the 8 KB it held.
+    #[test]
+    fn a_frame_grows_by_what_arrived() {
+        let frame = Frame::Roots { id: 3, roots: vec![7; 8_200] }.encode();
+        let back = joined(&split(frame.clone(), 1, 2_048), 100_000);
+        assert_eq!(back, vec![frame.clone()]);
+        assert_eq!(back[0].capacity(), frame.len());
     }
 
     #[test]

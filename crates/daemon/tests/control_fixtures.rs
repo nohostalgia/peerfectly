@@ -35,6 +35,8 @@ fn report() -> Report {
     let nas = named(Some("nas"), "0a1b-2c3d-4e5f-6a7b");
     let laptop = named(Some("laptop"), "1b2c-3d4e-5f6a-7b8c");
     let on = Network {
+        policy: true,
+        groups: vec!["role:controller".to_owned(), "site:milano".to_owned()],
         label: "home".to_owned(),
         tunnel: Tunnel::Up,
         standing: Standing::Current,
@@ -109,6 +111,7 @@ fn report() -> Report {
         ],
         peers: vec![
             Peer {
+                groups: vec!["role:sensore".to_owned(), "site:milano".to_owned()],
                 name: "nas.home.internal".to_owned(),
                 name_resolves: true,
                 id: nas.id.clone(),
@@ -119,8 +122,10 @@ fn report() -> Report {
                 standing: Standing::Current,
                 last_contact: Contact::Recorded { at: at(1_757_700_000) },
                 admin: true,
+                policy_room: None,
             },
             Peer {
+                groups: Vec::new(),
                 name: "laptop.home.internal".to_owned(),
                 name_resolves: true,
                 id: laptop.id.clone(),
@@ -134,6 +139,7 @@ fn report() -> Report {
                 standing: Standing::Current,
                 last_contact: Contact::NoneRecorded,
                 admin: false,
+                policy_room: None,
             },
         ],
         // A page of a larger network: the rest are asked after the cursor.
@@ -150,6 +156,8 @@ fn report() -> Report {
         }),
     };
     let off = Network {
+        policy: false,
+        groups: Vec::new(),
         label: "work".to_owned(),
         tunnel: Tunnel::Down,
         standing: Standing::LastKnown { at: at(1_757_600_000) },
@@ -203,6 +211,7 @@ fn report() -> Report {
         }],
         // Reachable when last known: an off network must still not draw it as now.
         peers: vec![Peer {
+            groups: Vec::new(),
             name: "build-box.work.internal".to_owned(),
             name_resolves: true,
             id: "5f6a-7b8c-9d0e-1f2a".to_owned(),
@@ -214,6 +223,7 @@ fn report() -> Report {
             standing: Standing::LastKnown { at: at(1_757_600_000) },
             last_contact: Contact::Recorded { at: at(1_757_600_000) },
             admin: false,
+            policy_room: None,
         }],
         peer_count: 1,
         reachable_count: 0,
@@ -473,6 +483,13 @@ fn outcomes() -> Vec<Outcome> {
                     id: "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f".to_owned(),
                 },
                 daemon::control::HistoryEntry {
+                    at: 1_768_867_150_000,
+                    by: Some(named(Some("laptop"), "0a1b-2c3d-4e5f-6a7b")),
+                    does: Act::SetsPolicy(vec!["role:controller".to_owned(), "role:stampante".to_owned()]),
+                    no_effect: None,
+                    id: "3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d".to_owned(),
+                },
+                daemon::control::HistoryEntry {
                     at: 1_768_867_100_000,
                     by: Some(named(Some("laptop"), "0a1b-2c3d-4e5f-6a7b")),
                     does: Act::Admits(named(Some("tv"), "1b2c-3d4e-5f6a-7b8c")),
@@ -499,6 +516,48 @@ fn outcomes() -> Vec<Outcome> {
                 transport: "22".repeat(32),
             }),
         }),
+        // The access policy, shown, previewed, and asked about.
+        Outcome::PolicyShown(daemon::control::PolicyShown {
+            network: "casa".to_owned(),
+            leaves: vec![daemon::control::PolicyLeafShown {
+                group: "role:controller".to_owned(),
+                entries: vec![daemon::policing::EntryText {
+                    from: "role:sensore".to_owned(),
+                    same: vec!["site".to_owned()],
+                    ports: vec!["tcp 1883".to_owned()],
+                }],
+            }],
+            file: "[[to.\"role:controller\"]]\nfrom = \"role:sensore\"\n".to_owned(),
+        }),
+        Outcome::PolicyPreview(daemon::control::PolicyPreview {
+            network: "casa".to_owned(),
+            change: "adds an entry towards `role:controller`".to_owned(),
+            lines: vec![daemon::policing::PreviewLine {
+                from: daemon::policing::ClassView {
+                    groups: vec!["role:sensore".to_owned(), "site:milano".to_owned()],
+                    count: 12,
+                    names: vec!["s1".to_owned(), "s2".to_owned(), "s3".to_owned()],
+                },
+                to: daemon::policing::ClassView {
+                    groups: vec!["role:controller".to_owned()],
+                    count: 1,
+                    names: vec!["ctl".to_owned()],
+                },
+                before: "nothing".to_owned(),
+                after: "tcp 1883".to_owned(),
+            }],
+            acts: 1,
+            first: true,
+            against: "ab".repeat(32),
+        }),
+        Outcome::GroupsShown {
+            device: named(Some("s1"), "0a1b-2c3d-4e5f-6a7b"),
+            groups: vec!["role:sensore".to_owned(), "site:milano".to_owned()],
+        },
+        Outcome::AllowedShown {
+            device: named(Some("s1"), "0a1b-2c3d-4e5f-6a7b"),
+            allowed: "tcp 1883".to_owned(),
+        },
         Outcome::Failed { message: "the adapter would not come up".to_owned(), left_behind: vec!["a route".to_owned()] },
     ]
 }
@@ -658,6 +717,28 @@ fn administrator_table() -> Vec<(daemon::control::Command, bool)> {
             },
         },
         Command::History { network: casa(), by: Some("founder".to_owned()) },
+        Command::Groups {
+            network: casa(),
+            device: daemon::control::Target::Name("s1".to_owned()),
+            set: Some(vec!["role:sensore".to_owned()]),
+            confirm: None,
+        },
+        Command::Policy {
+            network: casa(),
+            action: daemon::control::PolicyAction::Show,
+            confirm: None,
+        },
+        Command::Groups {
+            network: casa(),
+            device: daemon::control::Target::Name("s1".to_owned()),
+            set: None,
+            confirm: None,
+        },
+        Command::Policy {
+            network: casa(),
+            action: daemon::control::PolicyAction::Apply { file: String::new() },
+            confirm: Some("ab".repeat(32)),
+        },
     ]
     .into_iter()
     .map(|command| {

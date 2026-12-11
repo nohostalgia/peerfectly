@@ -112,7 +112,7 @@ was wrong eleven times over, and each time the honest answer was the same.
 |---|---|---|
 | `platform/route_table.rs` | 4 | IP Helper has none |
 | `platform/driver.rs` | 3 | loading a library runs code from it, and asking whether Windows vouches for it has no wrapper |
-| `platform/pump.rs` | 3 | a Win32 message loop, outside a windowing toolkit |
+| `platform/pump.rs` | 8 | a Win32 message loop, and a window to be asked to close through (an upgrade, the end of a session), outside a windowing toolkit |
 | `platform/custody.rs` | 14 | CNG has none, and the key must not leave the chip |
 | `platform/protected.rs` | 11 | making a directory, or setting who may start the service, with a chosen access control has none |
 | `platform/who.rs` | 19 | who is at each end of a pipe: `interprocess` gives the process id and stops |

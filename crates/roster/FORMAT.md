@@ -107,8 +107,8 @@ whose stated id disagrees. The id is therefore redundant on the wire; it costs
 
 ## 5. Operation types and bodies
 
-The set is closed at nine. Adding a tenth means deciding how it merges
-against all nine existing types, so it is a change to the roster's semantics,
+The set is closed at ten. Adding an eleventh means deciding how it merges
+against all ten existing types, so it is a change to the roster's semantics,
 not an additive one. An unrecognized `type` is an error — never a skip, because
 the operation you cannot read might be a revocation.
 
@@ -123,6 +123,7 @@ the operation you cannot read might be a revocation.
 | `set_network` | A `NetworkParams` map directly |
 | `set_device` | A `SettingsChange` map (below) |
 | `admit_batch` | A `BatchHeader` map (§37) |
+| `set_policy` | `{ "leaves": [ { "group": tstr, "entries": [ Entry ... ] } ... ] }` (below) |
 
 Note `rename`'s key order: `name` (4) precedes `device` (6), by length.
 
@@ -175,6 +176,55 @@ Each field is an array of **zero or one** values: empty leaves the field alone,
 one value sets it. A value of the empty byte string clears an address or a
 relay. At least one field must be set. The settings themselves are §33's.
 
+### set_policy
+
+```text
+SetPolicy = { "leaves": [ { "group": tstr, "entries": [ Entry ... ] } ... ] }
+                                    ; a group, or "*" for every device
+Entry = {
+  ? "dst": any,            ; reserved: refused (`invalid_value`)
+  "from": tstr,            ; "*" or a group
+  "same": [ tstr ... ],    ; keys both ends share, sorted, at most 4
+  "ports": [ Range ... ]   ; sorted, at most 16; none is every port
+}
+
+Range = { "last": uint, "first": uint, "proto": "tcp" / "udp" / "any" }
+```
+
+Sets the policy leaves of one or more destination groups: who may open
+connections towards their members (`access-control`). The leaves are sorted by
+group, each group once, at least one. Entries are sorted, without repeats, at
+most 256. **No entries removes the leaf.** Several groups in one operation, so
+that one signature covers a policy applied whole; each leaf still resolves on
+its own (§16), and the operation's size bound (§10) is what limits how many. `dst` is reserved for subnet routers:
+an entry carrying it is refused until they exist. A port range runs from `first`
+to `last`, both included, `first` at least 1 and `last` at least `first`.
+
+A group is a plain name or `key:value`: lowercase letters, digits, `-` and `_`,
+with at most one `:` between a non-empty key and value, 32 bytes in all. A
+device carries at most one group per key; a `same` key is spelled as a plain
+group. A leaf's destination is a group or `*`: the leaf of `*` governs every
+device, beside the leaves of its own groups.
+
+`admin` is every admin's group, by its role. No act gives it: a `set_device`
+naming it is refused where it is made, and a leaf carrying it is matched as if
+it did not. Both ends of an opening are judged by their leaf's groups and, for
+an admin (its record's `role`), `admin`, which counts towards no bound.
+
+**A light member's leaves.** A light member holds the parameters with the
+policy by its root, and takes the leaves of its destinations (its groups', and
+`*`'s) apart, in pieces that each fit the least message every end takes: first a
+leaf's head, its number of entries (`u16be`) and its `Proof` in the policy tree;
+then its entries, each as its own canonical bytes, preceded by their length
+(`u16be`). It hashes them as they come — a leaf's value is
+`BLAKE3-derive("peerfectly policy leaf v1", leaf bytes)`, and a leaf's bytes are
+the CBOR array header of its entries followed by each entry's bytes — and
+believes the leaf only once every entry came and the hash proves against the
+root. It keeps them compact, in a store of the room it declared at admission as
+the capability `policy_room:<bytes>` (a decimal number); an admin's device
+refuses an act that would give a light member more than that room, none
+declared counting as 0 (`access-control` D9, D16).
+
 ### NetworkParams
 
 ```text
@@ -182,7 +232,7 @@ NetworkParams = {
   "ula": bstr,
   ? "ipv4": bstr(5),
   "relay": [] / [tstr],
-  ? "policy": [ Rule ... ],
+  ? "policy": Policy,
   "suffix": tstr,
   ? "anchors": [ bstr(32) ... ],
   "founder": Founder,
@@ -192,7 +242,7 @@ NetworkParams = {
 
 Founder = { "signing": bstr(32), "transport": bstr(32) }
 
-Rule = { "to": tstr, "from": tstr }
+Policy = { "root": bstr(32) } / { "leaves": [ { "group": tstr, "entries": [ Entry ... ] } ... ] }
 
 Leaving = {
   "relay": tstr,
@@ -213,9 +263,12 @@ existed.
 
 `anchors` names the full members light members fall back to: device ids, sorted,
 without repeats, at most 32. An entry naming a device that is not a member is
-ignored by derivation. `policy` is the access policy: rules letting members of
-group `from` open sessions to members of group `to`, sorted, without repeats, at
-most 256. With no policy every member may reach every other.
+ignored by derivation. `policy` is the access policy (`set_policy` above): a full
+member's state carries its leaves, sorted by group, and a light member's its
+root alone; both make the same `policy` parameter leaf (§33). **An operation's
+parameters never carry it**: a `create_network` or `set_network` whose
+parameters hold `policy` is refused (`invalid_value`), since only `set_policy`
+sets it. With no policy every member may open towards every other.
 
 In derived state the parameters are leaves, one per parameter (§33), and a
 `set_network` changes only the leaves it changes (§16).
@@ -456,7 +509,10 @@ its peers reject, which is a fork. They change only with the domain tag.
 | Groups per device | 16 |
 | Group name | 32 bytes |
 | Anchors | 32 |
-| Access policy rules | 256 |
+| Entries per policy leaf | 256 |
+| `same` keys per entry | 4 |
+| Port ranges per entry | 16 |
+| Groups per light member | 4 (judged when an admin sets them, §33) |
 | Entries per batch | 65 536 |
 | Batch label | 64 bytes |
 | Batch entry serial | 64 bytes |
@@ -642,6 +698,10 @@ each changes:
 - `set_device` **per field**: mode, groups, address and relay each take their
   latest writer. A device admitted by a batch starts from the header's mode and
   groups and its entry's address.
+- `set_policy` **per destination group**: each group's leaf takes its latest
+  writer, from the leaves the base held. Two admins changing the leaves of two
+  groups at once both take effect. The `policy` parameter leaf is the root of
+  the leaves that result; a `set_network` never changes it.
 
 Device **capabilities are immutable**: no operation type changes them.
 
@@ -798,7 +858,7 @@ SignedSnapshot = { "sig": bstr(64), "body": bstr }
 | `root` | The state root (§34) |
 | `heads` | The covered set: every causal ancestor of these, with the heads themselves |
 | `depths` | The causal depth of each head |
-| `delta` | The devices whose leaves differ from the first root it follows: what a light member looks at for revocations |
+| `delta` | The devices whose leaves differ from any root it follows: what a light member looks at for revocations |
 | `signer` | Who signed, with its proof against the first root in `previous`, or against `root` itself when there is none: an admin's device leaf and its membership proof (§35), or the founder's keys and the proof of the `founder` leaf in the parameters tree beside the devices tree's root |
 | `author` | The key id that signed |
 | `network` | So a root cannot be lifted between networks |
@@ -881,6 +941,17 @@ lighter root is not an error (`Lighter`), and it is not passed on.
 Revocations are the exception a light member keeps: a revocation in the `delta`
 of any validly signed root applies at once, even from a sibling that loses, and
 stays until a root that covers it is adopted.
+
+**The next root joins the siblings.** A full member keeps the valid roots lighter
+than the one it holds that its root does not follow — at most 31, beside the
+root held and across a restart — and serves them before the roots after one
+asked for. The next root its admin signs follows the root held and every
+sibling it keeps: `previous` names them all, in root order; the signer is proved
+in the first of them, so a sibling first in that order that does not prove the
+signer is left out; and `delta` names every device whose leaf in any root it
+follows it no longer holds as it was. A member on either branch finds in it
+what the other changed, and lets the sibling's revocations go once it adopts
+it. Nothing else joins branches: every other root follows one root.
 
 Rollback is what the old sequence rule was for, and it does not return: an old
 root is lighter than the one a node holds, so it changes nothing there.
@@ -1037,7 +1108,10 @@ value = BLAKE3-derive("peerfectly device leaf v1", DeviceLeaf bytes)
 
 `ipv4` is an assigned address, four bytes, or empty; `relay` a relay key, 32
 bytes, or empty; `mode` is `"full"` or `"light"`; groups are sorted, without
-repeats, at most 16 of at most 32 bytes each. Every field is present: an address
+repeats, at most one per key, at most 16 of at most 32 bytes each. A light member
+carries at most 4, judged where an admin sets them rather than where a leaf is
+read: two admins at once can derive a light member with more, and its leaf
+still reads. Every field is present: an address
 not set is the empty string, which has one spelling.
 
 **Parameters.** Each parameter is a leaf of its own, so it can be proved, fetched
@@ -1057,7 +1131,7 @@ value = BLAKE3-derive("peerfectly parameter leaf v1", value bytes)
 | `relays` | `[ tstr ]`, exactly one in this version |
 | `leaving` | `{ "relay": tstr, "until": uint }` |
 | `anchors` | device ids, sorted, without repeats, at most 32 |
-| `policy` | rules `{ "to": tstr, "from": tstr }`, sorted, without repeats, at most 256 |
+| `policy` | the root of the policy tree, `bstr(32)` (below) |
 | `window` | the freshness window in seconds, `uint` |
 
 **A leaf is absent when its parameter has its default** — no IPv4 range, no
@@ -1065,6 +1139,19 @@ relay, not moving, no anchors, no policy — and a present leaf must carry
 something else: an empty anchor list written out would be a second spelling of
 none, and so a second root for one state. A leaf whose name this format does not
 know is refused, never skipped.
+
+**Policy leaves.** The access policy is a tree of its own, one leaf per
+destination group, and the `policy` parameter carries its root:
+
+```text
+key   = BLAKE3-derive("peerfectly policy position v1", group)
+value = BLAKE3-derive("peerfectly policy leaf v1", [ Entry ... ] bytes)
+```
+
+A member holding the parameters holds 32 bytes of policy, and checks any leaf
+it is handed against them with a proof in the policy tree. A network with no
+policy has no `policy` leaf, so its roots are those it had before policies
+existed.
 
 ## 34. The state root
 
@@ -1093,11 +1180,15 @@ A root commits to its state by hash, so the state itself travels apart to a full
 member that holds nothing yet: as its leaves, in pieces of at most 65 536 bytes.
 
 ```text
-StatePiece = { "devices": [ bstr ... ], "parameters": [ { "name": tstr, "value": bstr } ... ] }
+StatePiece = { "devices": [ bstr ... ], ? "policies": [ bstr ... ],
+               "parameters": [ { "name": tstr, "value": bstr } ... ] }
 ```
 
-`devices` are encoded device leaves, in the order of their ids; `parameters` are
-present in the first piece only. **Nothing is believed until the last piece is
+`devices` are encoded device leaves, in the order of their ids; `policies` are
+the policy's leaves as `{ "group": tstr, "entries": [ Entry ... ] }`, in the
+order of their groups, left out of a piece that carries none; `parameters` are
+present in the first piece only. The leaves must make the root the `policy`
+parameter names. **Nothing is believed until the last piece is
 in**: the receiver rebuilds both trees, and takes the state only if it makes the
 root asked for. A device or a parameter given twice is refused. A piece that lies
 costs the receiver the download, never a wrong state. How pieces cross a session
@@ -1114,17 +1205,24 @@ over its entries, by device, and one over the pieces those entries travel in, by
 index — the **layout**.
 
 ```text
-BatchHeader = { "mode": tstr, "block": bstr, "count": uint, "label": tstr,
+BatchHeader = { "mode": tstr, "count": uint, "label": tstr,
                 "groups": [ tstr ... ], "layout": bstr(32), "pieces": uint,
-                "entries": bstr(32) }
+                "entries": bstr(32), "offsets": bstr,
+                ? "capabilities": [ tstr ... ] }
 BatchEntry  = { "ipv4": bstr, "keys": [ KeyEntry ... ], "name": tstr, "serial": bstr }
 BatchPiece  = { "batch": bstr(32), "index": uint, "proof": Proof,
                 "entries": [ BatchEntry ... ] }
 ```
 
-- `count` is 1 to 65 536; `pieces` is 1 to `count`. `block` is an IPv4 range, or
-  empty. `label` is at most 64 bytes. `mode` and `groups` are what every entry is
-  admitted with; the role is always member.
+- `count` is 1 to 65 536; `pieces` is 1 to `count`. `offsets` is the run of IPv4
+  offsets the entries are given theirs from (its first offset and its length, 4
+  bytes each), or empty. `label` is at most 64 bytes. `mode` and `groups` are what
+  every entry is admitted with; the role is always member.
+- `capabilities` are what every entry declares, sorted, without repeats, at most
+  16: a lot of boards declares there the room its boards keep for policy leaves
+  (`policy_room:<bytes>`). The key is written only where the lot declares some,
+  never empty, so a header without it is the bytes it was before it existed; a
+  node from before it refuses a header carrying it.
 - An entry is a device's public keys, name, serial (at most 64 bytes, or empty)
   and the address assigned from the block, or empty. It carries the rules every
   device keeps, checked as it arrives.
@@ -1171,3 +1269,80 @@ once. Revoking an admin keeps that admin's whole batches as ancestors, so they
 stand; what the revocation is concurrent with — the admin's batches held only by
 their header, and its acts resting on another's recent batch — is voided, and is
 reported before signing.
+
+# A light member
+
+## 39. The root as a stream
+
+A member holding little memory reads a root in pieces and never holds it whole.
+What it is handed is the root's **stream**: the bytes of the signed root in an
+order it can verify as they come.
+
+```text
+stream  = sig (64) || u16be(len) || head || entries
+head    = the body with the entries of `delta` left out
+entries = the entries of `delta`, in order, 34 bytes each: 0x58 0x20 || device id
+```
+
+The body is the head up to `delta`'s array header, then the entries, then the
+rest of the head: exactly the bytes that were signed. Nothing signed changes,
+and a full member makes the stream of any root it holds. The entries' count and
+place are read from the head itself: its array header says how many, and where
+decoding the head meets that header is where they were left out.
+
+A reader takes the head first and decodes it with every bound and check §22
+makes, then opens the signature's check with the key `author` names. For
+ed25519 it first makes the checks a stream verifier leaves out and §9's strict
+profile makes: `R` decompresses and is not of small order, the key is not of
+small order; `s` reduced is checked as the signature is read. For P-256 the
+SHA-256 digest is taken in pieces, high `s` refused as in §9. It takes the signing
+input up to the entries (§23), each entry as it comes — an id, strictly after
+the one before, kept only where it names a device the reader keeps — and the
+rest of the body, then checks the signature over everything. A root is offered
+to the member only then; a stream that fails anywhere leaves nothing.
+
+A head is bounded by the limits of §10 and §22, every field at its longest:
+`MAX_ROOT_HEAD` adds them up (`roster::limits`), and a head over it is refused. A
+board gives a head less room still, 6 KiB; a real head is a few hundred bytes
+and its signer's proof.
+
+**A stream is named by its signed bytes.** Its id is the BLAKE3 hash of the
+signing input (§23). A state root may be signed twice — two admins, or an act
+that changed nothing a leaf holds — so pieces are asked under the stream's id,
+and a reader asked for one stream reads no other. A root is told of by its
+**name**: its state root and its stream's id, 64 bytes.
+
+## 40. What a light member keeps
+
+```text
+LightMember = { "own": bstr, "view": View, "peers": [ Known ... ],
+                "params": NetworkParams, "contact": DeviceLeaf, "network": bstr(32) }
+own         = Shown / Evidence / { "keys": [ KeyEntry ... ] }
+Shown       = { "leaf": DeviceLeaf, "proof": MembershipProof, "against": bstr(32) }
+View        = { "aside": [ Remembered ... ], "chain": [ Remembered ... ],
+                "budget": uint, "network": bstr(32), ? "partial": [ Partly ... ],
+                ? "signers": [ bstr(32) ... ], "unjoined": [ { "root", "device" } ... ] }
+Remembered  = { "root": bstr(32), "delta": [ bstr(32) ... ], ? "partial": [ bstr(32) ... ],
+                "previous": [ bstr(32) ... ], "generation": uint }
+Partly      = { "root": bstr(32), "covered": [ bstr(32) ... ] }
+```
+
+- **Its own root by its hash.** `own` is its leaf, its proof and the hash of the
+  root they rest on (`Shown`), never that root's bytes. One kept before this was
+  `Evidence`, the root's bytes in it: read once, and kept as `Shown` from then on.
+  A member awaiting its admission keeps the keys it made.
+- **Deltas kept in part.** A root read in pieces keeps of its `delta` the entries
+  of the devices the member knew: itself, its contact, its peers, and the admins
+  it saw sign a root (`signers`, at most 16). Where that left any entry out, the
+  remembered root's `partial` lists the devices it was kept for, and the delta
+  tells only of them. A device it was not kept for, proving against a root before
+  it, is asked to renew; while a root set aside kept so is not joined (`partial`
+  of the view), such a device is not accepted at all. A root whose signer such a
+  delta tells nothing of is set aside, its revocations held, and not followed.
+- **Peers in the order learned.** `peers` lists the peers it checked, the one
+  learned least recently first, each once. A member keeps as many as it is told
+  (a board 8, a computer 64) and forgets the first past that; the bound is not
+  kept with it. One kept before held them by device, and reads back in that
+  order.
+- **Read back as it was.** `partial` and `signers` are absent where empty, and in
+  a view kept before them: such a view holds its deltas whole, as it did.

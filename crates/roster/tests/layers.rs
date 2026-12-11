@@ -520,3 +520,57 @@ fn a_whole_pass_over_a_stored_layer_is_checked_as_each_entry_is() {
     assert_eq!(whole.len(), 4, "the others stand");
     assert!(store.told() > 0, "and the store is told it lied");
 }
+
+/// **A layer on disk is not walked again at every derivation.** Laying a
+/// batch counts the devices it leaves out that it admits; asked a device at a
+/// time of a stored layer, each was a walk of its entries tree, at every
+/// derivation, and a device joining a network of nine lots of a thousand read
+/// 57 million nodes to replay its log (`light-streaming`, testbed,
+/// 2026-12-06). Counted once with the tree the layer makes, an act after a
+/// lot that leaves its devices out costs no walk of it.
+#[test]
+fn acts_after_a_lot_left_out_read_no_walk_of_it() {
+    let store = std::sync::Arc::new(support::MemoryLayers::default());
+    let mut roster = Roster::new();
+    roster.keep_layers_in(
+        std::sync::Arc::clone(&store) as std::sync::Arc<dyn roster::members::LayerStore>
+    );
+    let mut history = History::new();
+    history.genesis("g", 1);
+    let entries: Vec<BatchEntry> = (0..64)
+        .map(|board| {
+            let spec = board_spec(board);
+            BatchEntry { keys: spec.keys, name: spec.name, serial: vec![board], ipv4: None }
+        })
+        .collect();
+    // The same boards admitted twice: the second lot skips every one of them.
+    let header = BatchHeader::for_entries(&entries, Mode::Light, Vec::new(), None, "lot").unwrap();
+    history.op("first", 1, &["g"], OperationBody::AdmitBatch(header.clone()));
+    history.op("again", 1, &["first"], OperationBody::AdmitBatch(header));
+    let mut parent = "again".to_owned();
+    for n in 0..8 {
+        let label = format!("rename{n}");
+        let body = OperationBody::Rename { device: board_id(0), name: format!("b{n}") };
+        history.op(&label, 1, &[parent.as_str()], body);
+        parent = label;
+    }
+    // As a log is replayed: every operation, then the lots' pieces, the
+    // state derived again as the last one completes its lot, each act judged
+    // over what its ancestors imply.
+    for entry in history.entries() {
+        let _ = roster.offer_bytes(&entry.bytes);
+    }
+    let before = store.reads();
+    for batch in ["first", "again"] {
+        for piece in pieces_of(&history.id(batch), &entries).unwrap() {
+            let _ = roster.offer_piece(&piece);
+        }
+    }
+    let state = roster.state().unwrap();
+    assert_eq!(state.devices.len(), 65, "the founder and the boards, once");
+    let read = store.reads() - before;
+    // Each act judged builds the tree of the state before it once, some
+    // 1,500 nodes here: 11,789 in all. Walking the second lot's entries tree
+    // for each board it leaves out, at each, made it 54,161.
+    assert!(read < 20_000, "{read} nodes read replaying eight acts");
+}

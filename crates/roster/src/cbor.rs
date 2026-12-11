@@ -147,10 +147,31 @@ impl Writer {
         self.str(name)
     }
 
+    /// Writes bytes already encoded, as they are: the pieces of a value
+    /// written in pieces ([`piece`]), put back together.
+    #[cfg(test)]
+    pub(crate) fn raw(&mut self, encoded: &[u8]) -> &mut Self {
+        self.enc.writer_mut().extend_from_slice(encoded);
+        self
+    }
+
     /// Finishes, yielding the encoded bytes.
     pub fn finish(self) -> Vec<u8> {
         self.enc.into_writer()
     }
+}
+
+/// Encodes one piece of a value written in pieces and hands it to `put`.
+///
+/// CBOR is read item after item, so a value's encoding is the pieces of it
+/// one after another: a map's or an array's header, then its entries. A value
+/// a board keeps is written so, each piece small whatever the whole, and goes
+/// to its flash without ever being held in one block, which a heap broken up
+/// may not have (`light-streaming`, C3 run of 2026-12-05).
+pub(crate) fn piece(put: &mut dyn FnMut(&[u8]), build: impl FnOnce(&mut Writer)) {
+    let mut writer = Writer::new();
+    build(&mut writer);
+    put(&writer.finish());
 }
 
 // ---------------------------------------------------------------------------
@@ -173,6 +194,12 @@ impl<'a> Reader<'a> {
     /// Starts reading a buffer.
     pub fn new(input: &'a [u8]) -> Self {
         Self { rest: input }
+    }
+
+    /// How many bytes are left to read.
+    #[must_use]
+    pub fn remaining(&self) -> usize {
+        self.rest.len()
     }
 
     /// Consumes exactly `n` bytes.

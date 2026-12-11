@@ -178,10 +178,12 @@ pub mod merkle;
 pub mod moves;
 pub mod parameters;
 pub mod params;
+pub mod policy;
 pub mod roster;
 pub mod sign;
 pub mod snapshot;
 pub mod state;
+pub mod stream;
 pub mod transfer;
 pub mod types;
 

@@ -45,6 +45,36 @@ impl Windows {
     }
 }
 
+/// How long to wait before each further try at creating an adapter: some 15
+/// seconds in all, then the failure stands.
+const CREATED_AGAIN_AFTER: [std::time::Duration; 4] = [
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(4),
+    std::time::Duration::from_secs(8),
+];
+
+/// The adapter for a network, tried again a few times where Windows refuses it.
+///
+/// An adapter is removed after the process that made it closes it, and Windows
+/// finishes removing it on its own time. A service started again at once, as
+/// an upgrade does, asks for an adapter under the same identity meanwhile and
+/// is refused (2026-12-08: a reboot was needed to bring `home` up). Nothing
+/// waits on this that could carry a packet: until it is made there is no link.
+async fn created_again(name: &str, guid: [u8; 16]) -> Result<Adapter> {
+    let mut waits = CREATED_AGAIN_AFTER.iter();
+    loop {
+        match Adapter::create(name, Some(guid)) {
+            Ok(adapter) => return Ok(adapter),
+            Err(cause) => {
+                let Some(wait) = waits.next() else { return Err(cause) };
+                tracing::warn!(%cause, ?wait, "the adapter was refused; trying again");
+                tokio::time::sleep(*wait).await;
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl Machine for Windows {
     async fn create_adapter(
@@ -52,7 +82,7 @@ impl Machine for Windows {
         name: &str,
         guid: [u8; 16],
     ) -> Result<(Interface, Arc<dyn Packets>)> {
-        let adapter = Arc::new(Adapter::create(name, Some(guid))?);
+        let adapter = Arc::new(created_again(name, guid).await?);
         let interface = adapter.interface()?;
         // Before anything else touches it, so its automatic routes never outrank
         // the machine's own — including when this device holds no IPv4 address

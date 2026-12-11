@@ -819,7 +819,25 @@ fn the_merge_vectors_say_what_the_requirements_say() {
     assert_eq!(both.groups.len(), 1, "and so do the groups");
     let parameters = state_of("concurrent changes to different parameters both stand");
     assert_eq!(parameters.params.anchors, vec![support::device_id(9)]);
-    assert_eq!(parameters.params.policy.len(), 1);
+    assert_eq!(parameters.params.snapshot_window, 86_400, "and so does the window");
+    let policy = state_of("concurrent changes to two policy leaves both stand");
+    let leaves = policy
+        .params
+        .policy
+        .as_ref()
+        .and_then(|policy| policy.leaves())
+        .map(|leaves| leaves.keys().map(|group| group.as_str().to_owned()).collect::<Vec<_>>());
+    assert_eq!(
+        leaves,
+        Some(vec!["role:controller".to_owned(), "role:stampante".to_owned()]),
+        "both policy leaves stand"
+    );
+    let one = state_of("concurrent changes to one policy leaf keep one");
+    assert_eq!(
+        one.params.policy.as_ref().and_then(|policy| policy.leaves()).map(|leaves| leaves.len()),
+        Some(1),
+        "one destination, one leaf"
+    );
 
     // Admins are full.
     let light = state_of("a light device is not made an admin");

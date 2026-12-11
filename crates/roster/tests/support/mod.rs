@@ -671,9 +671,16 @@ pub struct MemoryLayers {
         std::sync::Mutex<std::collections::HashMap<roster::merkle::Hash, roster::merkle::Stored>>,
     derived: std::sync::Mutex<std::collections::BTreeMap<(OperationId, [u8; 32]), DerivedRows>>,
     told: AtomicU64,
+    /// How many nodes were read from it.
+    reads: AtomicU64,
 }
 
 impl MemoryLayers {
+    /// How many nodes were read from it: on disk, each is a lookup.
+    pub fn reads(&self) -> u64 {
+        self.reads.load(Ordering::SeqCst)
+    }
+
     /// How many times a check of what it answered failed.
     pub fn told(&self) -> u64 {
         self.told.load(Ordering::SeqCst)
@@ -703,6 +710,7 @@ impl MemoryLayers {
 
 impl roster::merkle::NodeSource for MemoryLayers {
     fn node(&self, hash: &roster::merkle::Hash) -> Option<roster::merkle::Stored> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         self.nodes.lock().expect("a test store's lock").get(hash).cloned()
     }
 

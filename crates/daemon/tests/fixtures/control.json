@@ -271,6 +271,54 @@
         }
       },
       false
+    ],
+    [
+      {
+        "Groups": {
+          "device": {
+            "Name": "s1"
+          },
+          "network": "casa",
+          "set": [
+            "role:sensore"
+          ]
+        }
+      },
+      true
+    ],
+    [
+      {
+        "Policy": {
+          "action": "Show",
+          "network": "casa"
+        }
+      },
+      false
+    ],
+    [
+      {
+        "Groups": {
+          "device": {
+            "Name": "s1"
+          },
+          "network": "casa"
+        }
+      },
+      false
+    ],
+    [
+      {
+        "Policy": {
+          "action": {
+            "Apply": {
+              "file": ""
+            }
+          },
+          "confirm": "abababababababababababababababababababababababababababababababab",
+          "network": "casa"
+        }
+      },
+      true
     ]
   ],
   "outcomes": [
@@ -423,6 +471,10 @@
                 "name": "laptop"
               }
             ],
+            "groups": [
+              "role:controller",
+              "site:milano"
+            ],
             "id": "3d4e-5f6a-7b8c-9d0e",
             "ipv4": {
               "Held": "100.64.0.4"
@@ -436,6 +488,10 @@
               {
                 "address": "fd00::2",
                 "admin": true,
+                "groups": [
+                  "role:sensore",
+                  "site:milano"
+                ],
                 "id": "0a1b-2c3d-4e5f-6a7b",
                 "ipv4": {
                   "Held": "100.64.0.2"
@@ -472,6 +528,7 @@
               }
             ],
             "peers_after": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+            "policy": true,
             "problem": {
               "at": {
                 "nanos_since_epoch": 0,
@@ -634,6 +691,10 @@
           {
             "address": "fd00::2",
             "admin": true,
+            "groups": [
+              "role:sensore",
+              "site:milano"
+            ],
             "id": "0a1b-2c3d-4e5f-6a7b",
             "ipv4": {
               "Held": "100.64.0.2"
@@ -917,6 +978,20 @@
             "id": "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f"
           },
           {
+            "at": 1768867150000,
+            "by": {
+              "id": "0a1b-2c3d-4e5f-6a7b",
+              "name": "laptop"
+            },
+            "does": {
+              "SetsPolicy": [
+                "role:controller",
+                "role:stampante"
+              ]
+            },
+            "id": "3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d"
+          },
+          {
             "at": 1768867100000,
             "by": {
               "id": "0a1b-2c3d-4e5f-6a7b",
@@ -957,6 +1032,85 @@
         ],
         "key": "founder",
         "network": "casa"
+      }
+    },
+    {
+      "PolicyShown": {
+        "file": "[[to.\"role:controller\"]]\nfrom = \"role:sensore\"\n",
+        "leaves": [
+          {
+            "entries": [
+              {
+                "from": "role:sensore",
+                "ports": [
+                  "tcp 1883"
+                ],
+                "same": [
+                  "site"
+                ]
+              }
+            ],
+            "group": "role:controller"
+          }
+        ],
+        "network": "casa"
+      }
+    },
+    {
+      "PolicyPreview": {
+        "acts": 1,
+        "against": "abababababababababababababababababababababababababababababababab",
+        "change": "adds an entry towards `role:controller`",
+        "first": true,
+        "lines": [
+          {
+            "after": "tcp 1883",
+            "before": "nothing",
+            "from": {
+              "count": 12,
+              "groups": [
+                "role:sensore",
+                "site:milano"
+              ],
+              "names": [
+                "s1",
+                "s2",
+                "s3"
+              ]
+            },
+            "to": {
+              "count": 1,
+              "groups": [
+                "role:controller"
+              ],
+              "names": [
+                "ctl"
+              ]
+            }
+          }
+        ],
+        "network": "casa"
+      }
+    },
+    {
+      "GroupsShown": {
+        "device": {
+          "id": "0a1b-2c3d-4e5f-6a7b",
+          "name": "s1"
+        },
+        "groups": [
+          "role:sensore",
+          "site:milano"
+        ]
+      }
+    },
+    {
+      "AllowedShown": {
+        "allowed": "tcp 1883",
+        "device": {
+          "id": "0a1b-2c3d-4e5f-6a7b",
+          "name": "s1"
+        }
       }
     },
     {

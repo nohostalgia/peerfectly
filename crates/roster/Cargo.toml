@@ -16,7 +16,12 @@ std = ["blake3/std", "p256/std", "p256/pem", "p256/precomputed-tables", "minicbo
 [dependencies]
 minicbor.workspace = true
 blake3.workspace = true
-ed25519-dalek = { workspace = true, features = ["rand_core"] }
+# `hazmat` for `verify_stream` alone: a root is verified as its pieces come
+# (`stream`), with the checks `verify_strict` makes besides made by hand
+# (`sign::StreamCheck`).
+ed25519-dalek = { workspace = true, features = ["rand_core", "hazmat"] }
+# The digest a P-256 root is signed over, taken in pieces as it comes.
+sha2.workspace = true
 p256.workspace = true
 signature.workspace = true
 portable-atomic-util.workspace = true
@@ -30,6 +35,9 @@ portable-atomic-util.workspace = true
 proptest.workspace = true
 hex.workspace = true
 serde_json.workspace = true
+# A signature with a small-order `R`, made by hand, which the stream check
+# must refuse as `verify_strict` does (`tests/stream.rs`).
+curve25519-dalek = "=5.1.0"
 
 # Writes the shared vectors to files, which needs an operating system.
 [[bin]]

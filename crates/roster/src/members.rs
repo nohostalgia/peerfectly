@@ -238,6 +238,9 @@ pub struct Layer {
     batch: OperationId,
     mode: Mode,
     groups: Vec<Group>,
+    /// The capabilities every device of the lot declares, as its header says
+    /// (`access-control` D16).
+    capabilities: Vec<crate::types::Capability>,
     held: Held,
     /// The trees this layer was laid over, with what it left out, and the tree
     /// that made.
@@ -290,6 +293,8 @@ struct LaidOver {
     stored: Option<merkle::Hash>,
     left_out: [u8; 32],
     tree: merkle::Tree,
+    /// How many of the devices left out the layer admits.
+    leaving: usize,
 }
 
 impl core::fmt::Debug for Layer {
@@ -363,11 +368,20 @@ impl Layer {
         Self::with_held(batch, mode, groups, Held::Stored { store, entries, count })
     }
 
+    /// The same layer, its devices declaring `capabilities`: what the lot's
+    /// header declares for every one of them.
+    #[must_use]
+    pub fn with_capabilities(mut self, capabilities: Vec<crate::types::Capability>) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
     fn with_held(batch: OperationId, mode: Mode, groups: Vec<Group>, held: Held) -> Self {
         Self {
             batch,
             mode,
             groups,
+            capabilities: Vec::new(),
             held,
             trees: Mutex::new(Vec::new()),
             skipped: Mutex::new(Vec::new()),
@@ -744,7 +758,8 @@ impl Layer {
 
     /// The leaf derivation gives a board nothing else names: its entry's keys
     /// and name, a member and not a founder, admitted by the batch, with the
-    /// batch's mode and groups and its entry's address.
+    /// batch's mode, groups and capabilities and its entry's address: the
+    /// leaf `BatchEntry::admitted_spec` makes.
     fn leaf_of(&self, device: DeviceId, entry: &BatchEntry) -> Arc<DeviceLeaf> {
         Arc::new(DeviceLeaf {
             record: DeviceRecord {
@@ -753,7 +768,7 @@ impl Layer {
                 name: entry.name.clone(),
                 role: Role::Member,
                 added_by: self.batch,
-                capabilities: Vec::new(),
+                capabilities: self.capabilities.clone(),
             },
             settings: DeviceSettings::new(self.mode, self.groups.clone(), entry.ipv4, None)
                 .unwrap_or_default(),
@@ -787,7 +802,18 @@ impl Layer {
     /// spills the paths it makes to its store as it goes, and the tree comes
     /// back rooted in the store and the tree's own source together, holding
     /// nothing of the layer in memory.
-    fn laid_over(&self, tree: &merkle::Tree, left_out: &BTreeSet<DeviceId>) -> merkle::Tree {
+    ///
+    /// With it, how many of the devices in `left_out` the layer admits:
+    /// counted in the same pass over its devices, and remembered with the
+    /// tree. Asked of a stored layer a device at a time, it walked the entries
+    /// tree on disk for each device left out at every derivation: 57 million
+    /// nodes read to replay nine lots of a thousand, 79 s where memory took
+    /// one (`light-streaming`, testbed, 2026-12-06).
+    fn laid_over(
+        &self,
+        tree: &merkle::Tree,
+        left_out: &BTreeSet<DeviceId>,
+    ) -> (merkle::Tree, usize) {
         let digest = {
             let mut hasher = blake3::Hasher::new_derive_key("peerfectly layer left out v1");
             for device in left_out {
@@ -801,7 +827,7 @@ impl Layer {
                 .iter()
                 .find(|laid| laid.root == root && laid.stored == stored && laid.left_out == digest)
         {
-            return laid.tree.clone();
+            return (laid.tree.clone(), laid.leaving);
         }
         let mut laid = tree.clone();
         let store = self.store().cloned();
@@ -813,10 +839,17 @@ impl Layer {
         // from the store for every board, fifty minutes a million
         // (`scalable-membership` 16.7). The leaves are the batch's, bounded as
         // a batch is.
+        let mut leaving = 0_usize;
         let mut leaves: Vec<(merkle::Hash, merkle::Hash)> = self
             .all_devices()
             .into_iter()
-            .filter(|(device, _)| !left_out.contains(device))
+            .filter(|(device, _)| {
+                let out = left_out.contains(device);
+                if out {
+                    leaving = leaving.saturating_add(1);
+                }
+                !out
+            })
             .map(|(device, entry)| {
                 (DeviceLeaf::position(&device), self.leaf_of(device, &entry).value_hash())
             })
@@ -831,9 +864,9 @@ impl Layer {
             if held.len() >= TREES_REMEMBERED {
                 held.remove(0);
             }
-            held.push(LaidOver { root, stored, left_out: digest, tree: laid.clone() });
+            held.push(LaidOver { root, stored, left_out: digest, tree: laid.clone(), leaving });
         }
-        laid
+        (laid, leaving)
     }
 }
 
@@ -1108,9 +1141,9 @@ impl Members {
     /// a batch's layer before it changes anything, and leaves out what its
     /// batch skipped against its ancestors and what anything else names.
     pub fn lay(&mut self, layer: Arc<Layer>, left_out: Arc<BTreeSet<DeviceId>>) {
-        let leaving = left_out.iter().filter(|device| layer.admits(device)).count();
+        let (tree, leaving) = layer.laid_over(&self.tree, &left_out);
         self.len = self.len.saturating_add(layer.len().saturating_sub(leaving));
-        self.tree = layer.laid_over(&self.tree, &left_out);
+        self.tree = tree;
         self.layers.push(Laid { layer, left_out });
     }
 

@@ -11,13 +11,12 @@ rust-version.workspace = true
 # Everything a machine with an operating system has. Without it the crate is
 # `no_std` + `alloc`, for a microcontroller member.
 default = ["std"]
-std = ["roster/std", "tunnel/std", "blake3/std", "roster-sync/std"]
+std = ["roster/std", "tunnel/std", "blake3/std"]
 
 [dependencies]
 roster = { path = "../roster", default-features = false }
 tunnel = { path = "../tunnel", default-features = false }
 transport-wire = { path = "../transport-wire" }
-roster-sync = { path = "../roster-sync", default-features = false }
 blake3.workspace = true
 
 [dev-dependencies]

@@ -343,7 +343,35 @@ impl Snapshot {
         author: KeyId,
         previous: Option<(&Self, &RosterState)>,
     ) -> Result<Self> {
-        let proved_in = previous.map_or(state, |(_, before)| before);
+        Self::joining(state, covering, author, previous.as_slice())
+    }
+
+    /// The snapshot of `state` covering `covering`, signed by the device
+    /// holding `author`, following every root of `previous`: a root joining
+    /// two branches, where admins acted at once.
+    ///
+    /// The roots it follows are named in root order, and the signer is proved
+    /// in the first of them, which is what [`Self::proved_against`] reads. The
+    /// delta names every device whose leaf in **any** root it follows this one
+    /// no longer holds as it was: a member on either branch finds in it what
+    /// the other branch changed, so a member that set a branch aside can let
+    /// that branch's invalidations go once it adopts this root.
+    ///
+    /// # Errors
+    ///
+    /// When the signer is not an admin in the state it is proved in, or the
+    /// body is not well formed: the delta holds more than a root may, or more
+    /// roots are followed than a root may name.
+    pub fn joining(
+        state: &RosterState,
+        covering: Covering,
+        author: KeyId,
+        previous: &[(&Self, &RosterState)],
+    ) -> Result<Self> {
+        let mut previous = previous.to_vec();
+        previous.sort_by_key(|(root, _)| root.root);
+        previous.dedup_by_key(|(root, _)| root.root);
+        let proved_in = previous.first().map_or(state, |(_, before)| before);
         let signer = if proved_in.is_founder_key(&author) {
             let proof = FounderProof::of(proved_in).ok_or(Error::UnauthorizedAuthor)?;
             RootSigner::Founder { keys: proved_in.params.founder, proof }
@@ -356,17 +384,18 @@ impl Snapshot {
             let proof = MembershipProof::of(proved_in, &device).ok_or(Error::UnauthorizedAuthor)?;
             RootSigner::Device { leaf, proof }
         };
-        let (generation, previous_roots, delta) = match previous {
-            Some((before, before_state)) => (
-                before.generation.saturating_add(1),
-                alloc::vec![before.root],
-                state.delta_from(before_state),
-            ),
-            None => (1, Vec::new(), Vec::new()),
-        };
+        let generation = previous
+            .iter()
+            .map(|(before, _)| before.generation)
+            .max()
+            .map_or(1, |highest| highest.saturating_add(1));
+        let mut delta: Vec<DeviceId> =
+            previous.iter().flat_map(|(_, before)| state.delta_from(before)).collect();
+        delta.sort_unstable();
+        delta.dedup();
         Self::new(
             generation,
-            previous_roots,
+            previous.iter().map(|(before, _)| before.root).collect(),
             state.root(),
             covering,
             delta,
@@ -374,6 +403,54 @@ impl Snapshot {
             author,
             state.network,
         )
+    }
+
+    /// The snapshot of `state` following `held` and, as far as it can,
+    /// `siblings`: the valid roots lighter than `held` that `held` does not
+    /// follow ([`crate::roster::Roster::siblings`]). A member that set one of
+    /// them aside holds its invalidations, and those it kept only in part
+    /// stop it accepting what it did not know, until a root naming that one
+    /// is adopted: this is that root.
+    ///
+    /// Every sibling is followed where together they make a root. Where they
+    /// do not, as many as do, oldest first: each is taken where the root with
+    /// it is still one — its signer proved in the first in root order, its
+    /// delta within a root's bounds — and left out where it is not. A sibling
+    /// left out stays kept, and the next root tries it again: one that cannot
+    /// be joined does not keep the others from being joined. What is left
+    /// with none is [`Self::over`] `held`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::over`] `held`.
+    pub fn following_all(
+        state: &RosterState,
+        covering: &Covering,
+        author: KeyId,
+        held: (&Self, &RosterState),
+        siblings: &[(&Self, &RosterState)],
+    ) -> Result<Self> {
+        let candidates: Vec<(&Self, &RosterState)> =
+            siblings.iter().filter(|(sibling, _)| sibling.root != held.0.root).copied().collect();
+        let with = |joined: &[(&Self, &RosterState)]| {
+            let mut previous = joined.to_vec();
+            previous.push(held);
+            Self::joining(state, covering.clone(), author, &previous)
+        };
+        if candidates.is_empty() {
+            return with(&[]);
+        }
+        if let Ok(root) = with(&candidates) {
+            return Ok(root);
+        }
+        let mut joined: Vec<(&Self, &RosterState)> = Vec::with_capacity(candidates.len());
+        for sibling in candidates {
+            joined.push(sibling);
+            if with(&joined).is_err() {
+                joined.pop();
+            }
+        }
+        with(&joined)
     }
 
     /// Whether the signer is proved, against `previous_root` — the first root
@@ -494,15 +571,41 @@ impl Snapshot {
     ///
     /// When the bytes are not a canonical snapshot body.
     pub fn decode(body_bytes: &[u8]) -> Result<Self> {
+        Self::decode_parts(body_bytes, true).map(|(body, _)| body)
+    }
+
+    /// Reads a body from its bytes with `delta`'s entries left out — a root's
+    /// head (`crate::stream`) — under every bound and check
+    /// [`Self::decode`] makes. The body comes back with an empty `delta`,
+    /// beside where in `head_bytes` the entries were left out and how many
+    /// the body says there are.
+    ///
+    /// # Errors
+    ///
+    /// When the bytes are not a canonical snapshot body with its entries
+    /// left out.
+    pub fn decode_head(head_bytes: &[u8]) -> Result<(Self, LeftOut)> {
+        Self::decode_parts(head_bytes, false)
+    }
+
+    /// [`Self::decode`], reading `delta`'s entries or, without `entries`,
+    /// finding them left out.
+    pub(crate) fn decode_parts(body_bytes: &[u8], entries: bool) -> Result<(Self, LeftOut)> {
         let mut reader = Reader::new(body_bytes);
         let mut map = reader.map(SNAPSHOT_SCHEMA)?;
         let root = hash(map.key("root")?)?;
 
         let delta_reader = map.key("delta")?;
         let delta_count = delta_reader.array(limits::MAX_OPERATIONS, "snapshot delta")?;
-        let mut delta = Vec::with_capacity(delta_count);
-        for _ in 0..delta_count {
-            delta.push(DeviceId::decode(delta_reader)?);
+        let left_out = LeftOut {
+            at: body_bytes.len().saturating_sub(delta_reader.remaining()),
+            count: delta_count,
+        };
+        let mut delta = Vec::with_capacity(if entries { delta_count } else { 0 });
+        if entries {
+            for _ in 0..delta_count {
+                delta.push(DeviceId::decode(delta_reader)?);
+            }
         }
 
         let heads_reader = map.key("heads")?;
@@ -535,7 +638,7 @@ impl Snapshot {
         map.finish()?;
         reader.finish()?;
 
-        Self::new(
+        let body = Self::new(
             generation,
             previous,
             root,
@@ -544,8 +647,19 @@ impl Snapshot {
             signer,
             author,
             network,
-        )
+        )?;
+        Ok((body, left_out))
     }
+}
+
+/// Where a body's `delta` entries are, or were left out: the place in its
+/// bytes right after `delta`'s array header, and how many it says there are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeftOut {
+    /// The place, in bytes from the body's start.
+    pub at: usize,
+    /// How many entries.
+    pub count: usize,
 }
 
 /// Reads a 32-byte hash.
@@ -570,6 +684,8 @@ pub struct RawSnapshot {
     body_bytes: Vec<u8>,
     /// The decoded body.
     body: Snapshot,
+    /// Where its `delta` entries are in the body.
+    left_out: LeftOut,
 }
 
 impl RawSnapshot {
@@ -588,8 +704,8 @@ impl RawSnapshot {
 
         let mut signature = [0u8; limits::SIGNATURE_LEN];
         signature.copy_from_slice(signature_bytes);
-        let body = Snapshot::decode(&body_bytes)?;
-        Ok(Self { signature, body_bytes, body })
+        let (body, left_out) = Snapshot::decode_parts(&body_bytes, true)?;
+        Ok(Self { signature, body_bytes, body, left_out })
     }
 
     /// The decoded body. Authentic only once [`Self::verify`] succeeds.
@@ -632,6 +748,11 @@ impl RawSnapshot {
             body_bytes: self.body_bytes.clone(),
             body: self.body.clone(),
             signer: self.body.author,
+            // The stream's id is the hash of the signing input
+            // (`crate::stream::stream_id`), taken once here rather than at
+            // every piece served.
+            stream: *blake3::hash(&message).as_bytes(),
+            left_out: self.left_out,
         })
     }
 }
@@ -651,6 +772,10 @@ pub struct SignedSnapshot {
     body: Snapshot,
     /// The key id that signed it.
     signer: KeyId,
+    /// The id of its stream (`crate::stream`).
+    stream: crate::stream::StreamId,
+    /// Where its `delta` entries are in the body: what its stream moves.
+    left_out: LeftOut,
 }
 
 impl SignedSnapshot {
@@ -682,6 +807,49 @@ impl SignedSnapshot {
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         encode_signed(&self.signature, &self.body_bytes)
+    }
+
+    /// The id of its stream (`crate::stream`): what a light member asks its
+    /// pieces under.
+    #[must_use]
+    pub const fn stream_id(&self) -> crate::stream::StreamId {
+        self.stream
+    }
+
+    /// How long its stream is.
+    #[must_use]
+    pub fn stream_len(&self) -> usize {
+        crate::stream::HEAD_FRONT.saturating_add(self.body_bytes.len())
+    }
+
+    /// At most `room` bytes of its stream from `at` on, empty from its end on:
+    /// the bytes [`crate::stream::RootStream::of`] makes, cut from the body
+    /// held, so serving a piece neither decodes nor copies the root.
+    #[must_use]
+    pub fn stream_piece(&self, at: usize, room: usize) -> Vec<u8> {
+        let entries_len = self.left_out.count.saturating_mul(crate::stream::ENTRY_LEN);
+        let (before, rest) = self.body_bytes.split_at(self.left_out.at.min(self.body_bytes.len()));
+        let (entries, after) = rest.split_at(entries_len.min(rest.len()));
+        // The head is bounded far below 64 KiB (`limits::MAX_ROOT_HEAD`).
+        let head_len = u16::try_from(before.len().saturating_add(after.len()))
+            .unwrap_or(u16::MAX)
+            .to_be_bytes();
+        let parts: [&[u8]; 5] = [&self.signature, &head_len, before, after, entries];
+        let mut piece = Vec::with_capacity(room.min(self.stream_len().saturating_sub(at)));
+        let mut skip = at;
+        for part in parts {
+            if piece.len() >= room {
+                break;
+            }
+            let Some(rest) = part.get(skip..) else {
+                skip = skip.saturating_sub(part.len());
+                continue;
+            };
+            skip = 0;
+            let take = rest.len().min(room.saturating_sub(piece.len()));
+            piece.extend_from_slice(rest.get(..take).unwrap_or(rest));
+        }
+        piece
     }
 
     /// Whether two snapshots are the same attestation.

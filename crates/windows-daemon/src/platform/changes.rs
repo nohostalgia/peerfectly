@@ -175,7 +175,13 @@ pub fn subscribe(wake: Arc<Waker>) -> Result<Subscription, String> {
     // pointer to the boxed waker, which `subscription` keeps alive until every
     // registration is cancelled; the handle is ours to cancel.
     let status = unsafe {
-        NotifyIpInterfaceChange(AF_UNSPEC, Some(interface_changed), context, false, &raw mut handle)
+        NotifyIpInterfaceChange(
+            AF_UNSPEC,
+            Some(interface_changed),
+            context,
+            false.into(),
+            &raw mut handle,
+        )
     };
     registered(&mut subscription, status, handle, "interfaces")?;
 
@@ -186,7 +192,7 @@ pub fn subscribe(wake: Arc<Waker>) -> Result<Subscription, String> {
             AF_UNSPEC,
             Some(address_changed),
             context,
-            false,
+            false.into(),
             &raw mut handle,
         )
     };
@@ -195,7 +201,7 @@ pub fn subscribe(wake: Arc<Waker>) -> Result<Subscription, String> {
     let mut handle: HANDLE = core::ptr::null_mut();
     // SAFETY: as above.
     let status = unsafe {
-        NotifyRouteChange2(AF_INET, Some(route_changed), context, false, &raw mut handle)
+        NotifyRouteChange2(AF_INET, Some(route_changed), context, false.into(), &raw mut handle)
     };
     registered(&mut subscription, status, handle, "routes")?;
 

@@ -362,19 +362,35 @@ impl Syncer {
     /// Reported by nothing else. An operation let in this way and not kept is
     /// in the graph only until the next restart, and every operation kept
     /// after it, resting on it, is then one the log cannot place.
+    ///
+    /// Then all of them, those the message brought and those it released, put
+    /// in the order the graph took them, parents first: kept in that order, the
+    /// log a restart reads places every operation after its parents. Released
+    /// ones came last and by id, and an operation the message brought could
+    /// rest on one of them (the PC's `prova`, 2026-12-08).
     fn report_released(&self, pending: Vec<(OperationId, Vec<u8>)>, reception: &mut Reception) {
-        if pending.is_empty() {
-            return;
-        }
-        let waiting = self.roster.waiting_headers();
-        for (id, bytes) in pending {
-            let entered = self.roster.pending_bytes(&id).is_none()
-                && (self.roster.dag().contains(&id)
-                    || waiting.iter().any(|(batch, _)| *batch == id));
-            if entered && !reception.admitted.contains(&id) {
-                reception.admitted.push(id);
-                reception.accepted.push(bytes);
+        if !pending.is_empty() {
+            let waiting = self.roster.waiting_headers();
+            for (id, bytes) in pending {
+                let entered = self.roster.pending_bytes(&id).is_none()
+                    && (self.roster.dag().contains(&id)
+                        || waiting.iter().any(|(batch, _)| *batch == id));
+                if entered && !reception.admitted.contains(&id) {
+                    reception.admitted.push(id);
+                    reception.accepted.push(bytes);
+                }
             }
+        }
+        if reception.admitted.len() > 1 && reception.admitted.len() == reception.accepted.len() {
+            let dag = self.roster.dag();
+            let mut both: Vec<(OperationId, Vec<u8>)> = core::mem::take(&mut reception.admitted)
+                .into_iter()
+                .zip(core::mem::take(&mut reception.accepted))
+                .collect();
+            // A header still waiting for its pieces is in no graph yet, and is
+            // nobody's parent: last.
+            both.sort_by_key(|(id, _)| dag.position(id).unwrap_or(usize::MAX));
+            (reception.admitted, reception.accepted) = both.into_iter().unzip();
         }
     }
 
@@ -445,6 +461,37 @@ impl Syncer {
         Ok(in_messages(taken))
     }
 
+    /// The operations held here, by position, that are ancestors of one the
+    /// peer named: what it holds already or what its base covers.
+    ///
+    /// A node takes an operation only once it holds every parent, and a node
+    /// resting on a base holds the base's heads: so a peer naming an operation
+    /// holds its ancestors or rests on a base that covers them. Those it does
+    /// not name lie beneath its base, and sent, they would be refused — the
+    /// genesis as a second one, a batch's pieces as having no header — at
+    /// every exchange until both ends compacted (the PC's `prova`,
+    /// 2026-12-08: some 2.4 MB of pieces an hour). A peer naming what it does
+    /// not hold denies itself what it lacks, as it always could.
+    fn beneath_named(&self, named: &BTreeSet<OperationId>) -> Vec<bool> {
+        let dag = self.roster.dag();
+        let mut beneath = vec![false; dag.len()];
+        // Latest first: a later operation's ancestors take in most of the
+        // earlier named ones, which are then passed over.
+        let mut positions: Vec<usize> = named.iter().filter_map(|id| dag.position(id)).collect();
+        positions.sort_unstable_by(|a, b| b.cmp(a));
+        for position in positions {
+            if beneath.get(position).copied().unwrap_or(true) {
+                continue;
+            }
+            for ancestor in dag.ancestors_of(position) {
+                if let Some(slot) = beneath.get_mut(ancestor) {
+                    *slot = true;
+                }
+            }
+        }
+        beneath
+    }
+
     /// Answers a peer's offer with what it lacks.
     fn answer_offer(&mut self, peer: DeviceId, offer: &Offer) -> Reception {
         let mut reception = Reception::default();
@@ -469,12 +516,13 @@ impl Syncer {
         // offered: what it lacks is sent, and what it already has is reported.
         // The second half is the evidence a caller needs to know an operation
         // reached that peer, and it costs nothing — the peer named it itself.
+        let beneath = self.beneath_named(&held);
         let mut missing: Vec<Vec<u8>> = Vec::new();
         let mut theirs: Vec<OperationId> = Vec::new();
-        for operation in self.roster.dag().operations() {
+        for (index, operation) in self.roster.dag().operations().iter().enumerate() {
             if held.contains(&operation.id()) {
                 theirs.push(operation.id());
-            } else {
+            } else if !beneath.get(index).copied().unwrap_or(false) {
                 // The exact verified bytes. Re-serializing a decoded structure
                 // and sending that would risk a peer computing a different id
                 // for the same operation.
@@ -498,6 +546,8 @@ impl Syncer {
         // first. Of each batch held here, whole or in part: none where the
         // peer holds it whole, those its bitmap lacks where it holds it in
         // part, and every one where it lacks the header, which went above.
+        // None where the header lies beneath what the peer named: its base
+        // covers that batch, and it would refuse each piece.
         let batches = self
             .roster
             .whole_batches()
@@ -507,6 +557,12 @@ impl Syncer {
         for batch in batches {
             let holding = offer.holding(&batch);
             if holding.is_none() && held.contains(&batch) {
+                continue;
+            }
+            let covered = self.roster.dag().position(&batch).is_some_and(|index| {
+                !held.contains(&batch) && beneath.get(index).copied().unwrap_or(false)
+            });
+            if covered {
                 continue;
             }
             for (index, piece) in self.roster.pieces_held(&batch) {
@@ -646,18 +702,25 @@ impl Syncer {
                 reason: Error::Roster(reason.clone()),
             });
         } else {
-            // What arrived, so a caller that keeps it keeps what was signed.
-            reception.snapshot = Some(bytes.to_vec());
+            let adopted = matches!(
+                admission,
+                roster::roster::SnapshotAdmission::Accepted { .. }
+                    | roster::roster::SnapshotAdmission::AdoptedUnverified { .. }
+            );
+            // What arrived, so a caller that keeps it keeps what was signed:
+            // only where it is now the root held. One already held, signed
+            // again by another admin, or lighter, was once written in place of
+            // the one held, and a restart would have gone back to it
+            // (`light-streaming`, testbed, 2026-12-06).
+            if adopted {
+                reception.snapshot = Some(bytes.to_vec());
+            }
             // A snapshot can complete operations that were waiting on it.
             self.settle();
             // A root newly adopted reaches every other session at once, light
             // members' above all: it is all they are given. One already held
             // or lighter goes nowhere, which is what ends a cycle.
-            if matches!(
-                admission,
-                roster::roster::SnapshotAdmission::Accepted { .. }
-                    | roster::roster::SnapshotAdmission::AdoptedUnverified { .. }
-            ) {
+            if adopted {
                 reception.forward = Some(Message::Snapshot(bytes.to_vec()));
             }
             // A full member holding nothing, given the root it was told to
@@ -720,6 +783,12 @@ impl Syncer {
             // The one held, sent again by an admin on opening a session:
             // nothing to keep, nothing to forward, nothing refused.
             AttestationAdmission::AlreadyHeld { .. } => {}
+            // Older than the one held: what a peer behind still carries, a
+            // device just joined above all, which holds the one its join gave
+            // it. Nobody misbehaved and nothing here changes; told as a
+            // refusal, it read as a fault on every admin a newcomer met
+            // (`light-streaming`, testbed, 2026-12-06).
+            AttestationAdmission::Refused { reason: roster::Error::SnapshotSequenceRegressed } => {}
             AttestationAdmission::Refused { reason } => {
                 reception.refusals.push(Refusal {
                     peer,

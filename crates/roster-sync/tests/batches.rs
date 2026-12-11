@@ -233,3 +233,56 @@ fn two_nodes_holding_different_halves_complete_each_other() {
     assert_eq!(delivered.to_right, evens.len());
     assert!(left.roster().dag().contains(&batch) && right.roster().dag().contains(&batch));
 }
+
+/// **What a peer's base covers is not sent to it**: a node that has not
+/// compacted answers a compacted one's offer with only what lies above the
+/// base, never the genesis or a batch's pieces beneath it, which the compacted
+/// node would refuse at every exchange (the PC's `prova`, 2026-12-08).
+#[test]
+fn a_compacted_peer_is_sent_nothing_its_base_covers() {
+    let (mut fixture, batch, _entries, pieces, _before) = with_batch(40);
+    // An operation after the batch, so the root's head is not the batch
+    // itself: a base keeps its heads.
+    fixture.extend(1);
+    let whole = holding(&fixture, &pieces);
+    let root = fixture.snapshot_bytes(whole.roster(), 1);
+    fixture.extend(12);
+
+    // The compacted end: every operation and piece, the root, then compacted.
+    let mut node = Roster::with_staleness_depth(2);
+    for bytes in &fixture.operations {
+        let _ = node.offer_bytes(bytes);
+    }
+    for piece in &pieces {
+        let _ = node.offer_piece(piece);
+    }
+    assert!(node.dag().contains(&fixture.head()), "every operation is held");
+    assert!(node.offer_snapshot(&root).is_accepted());
+    assert!(node.compact().unwrap() > 0, "the history beneath the root is gone");
+    assert!(!node.dag().contains(&batch), "the batch lies beneath the base");
+    let compacted = Syncer::new(node);
+
+    // The other end holds everything, and one operation more.
+    fixture.extend(1);
+    let newest = fixture.head();
+    let mut full = holding(&fixture, &pieces);
+
+    let (compacted_id, _) = ids();
+    let offer = Message::Offer(compacted.offer()).encode();
+    let replies = full.receive(compacted_id, &offer).replies;
+    let mut sent = Vec::new();
+    for reply in &replies {
+        match reply {
+            Message::Transfer(operations) => sent.extend(
+                operations
+                    .iter()
+                    .map(|bytes| roster::sign::RawOperation::decode(bytes).unwrap().id()),
+            ),
+            Message::Pieces(pieces) => {
+                panic!("{} pieces of a batch beneath the base", pieces.len())
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(sent, vec![newest], "only what lies above the base");
+}

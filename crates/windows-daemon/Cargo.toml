@@ -85,10 +85,15 @@ windows-sys = { workspace = true, features = [
     # for stopping the service (D3).
     "Win32_System_LibraryLoader",
     "Win32_UI_Shell",
+    # The tray closing when Windows asks, for an upgrade or the end of a
+    # session, and opened again after an upgrade: a window of its own to be
+    # asked through, and the registration that reopens it.
+    "Win32_Graphics_Gdi",
+    "Win32_System_Recovery",
 ] }
 # The firewall, through the COM API its own tools use (F-11), with the features
 # the firewall needs.
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_WindowsFirewall",
     "Win32_System_Com",
