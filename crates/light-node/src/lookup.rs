@@ -408,8 +408,10 @@ pub const PIECE_ROOM: usize = 1_536;
 pub enum PolicyAnswer {
     /// It stands on another policy root than the one asked under.
     OtherRoot,
-    /// The destination has no leaf: nothing opens towards it by it.
-    NoLeaf,
+    /// The destination has no leaf: nothing opens towards it by it. With the
+    /// proof of it (`roster::policy::leaf_absence`), which the asker checks
+    /// against the root before believing it.
+    NoLeaf(Vec<u8>),
     /// The leaf's head (`roster::policy::leaf_head`).
     Head(Vec<u8>),
     /// Entries from the one asked on (`roster::policy::leaf_entries`).
@@ -427,10 +429,13 @@ impl PolicyAnswer {
     pub fn encode(&self) -> Vec<u8> {
         match self {
             Self::OtherRoot => Vec::from([OTHER_ROOT]),
-            Self::NoLeaf => Vec::from([NO_LEAF]),
-            Self::Head(bytes) | Self::Entries(bytes) => {
+            Self::NoLeaf(bytes) | Self::Head(bytes) | Self::Entries(bytes) => {
                 let mut out = Vec::with_capacity(bytes.len().saturating_add(1));
-                out.push(if matches!(self, Self::Head(_)) { LEAF_HEAD } else { LEAF_ENTRIES });
+                out.push(match self {
+                    Self::NoLeaf(_) => NO_LEAF,
+                    Self::Head(_) => LEAF_HEAD,
+                    _ => LEAF_ENTRIES,
+                });
                 out.extend_from_slice(bytes);
                 out
             }
@@ -443,7 +448,8 @@ impl PolicyAnswer {
         let (&kind, rest) = bytes.split_first()?;
         match kind {
             OTHER_ROOT if rest.is_empty() => Some(Self::OtherRoot),
-            NO_LEAF if rest.is_empty() => Some(Self::NoLeaf),
+            // Without its proof, as before 0.8.0, it is no answer.
+            NO_LEAF if !rest.is_empty() => Some(Self::NoLeaf(rest.to_vec())),
             LEAF_HEAD => Some(Self::Head(rest.to_vec())),
             LEAF_ENTRIES if !rest.is_empty() => Some(Self::Entries(rest.to_vec())),
             _ => None,

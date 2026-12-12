@@ -1084,7 +1084,7 @@ impl Engine {
         let piece = match (&answer, &asked) {
             (None, _) => return Err(Stop::Unanswered),
             (Some(PolicyAnswer::OtherRoot), _) => return Err(Stop::OtherRoot),
-            (Some(PolicyAnswer::NoLeaf), Some(group)) => Piece::NoLeaf(group),
+            (Some(PolicyAnswer::NoLeaf(absence)), Some(group)) => Piece::NoLeaf(group, absence),
             (Some(PolicyAnswer::Head(head)), Some(group)) => Piece::Head(group, head),
             (Some(PolicyAnswer::Entries(bytes)), _) => Piece::Entries(bytes),
             (Some(_), None) => return Err(Stop::Failed(Taken::Unproved)),

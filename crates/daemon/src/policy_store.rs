@@ -76,7 +76,7 @@ impl FileStore {
                     let piece = if kind == HEAD {
                         Piece::Head(&group, head)
                     } else {
-                        Piece::NoLeaf(&group)
+                        Piece::NoLeaf(&group, head)
                     };
                     taking.take(self, piece)?;
                 }
@@ -149,7 +149,7 @@ impl PolicyStore for FileStore {
 
     fn received(&mut self, piece: Piece<'_>) {
         match piece {
-            Piece::NoLeaf(group) => self.record(NO_LEAF, Some(group), &[]),
+            Piece::NoLeaf(group, absence) => self.record(NO_LEAF, Some(group), absence),
             Piece::Head(group, head) => self.record(HEAD, Some(group), head),
             Piece::Entries(bytes) => self.record(ENTRIES, None, bytes),
         }

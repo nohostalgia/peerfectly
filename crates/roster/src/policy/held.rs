@@ -30,6 +30,11 @@
 //! compact form at once. A leaf is believed only when every entry came and the
 //! hash proves against the root: until then nothing of it is in use.
 //!
+//! A destination with no leaf is handed as the proof that the policy tree holds
+//! nothing at its position ([`leaf_absence`]). Believed without one, any member
+//! could keep a board from every opening the policy allows it, and the board
+//! would hold that empty set until the policy changed.
+//!
 //! # The room
 //!
 //! What a store holds is bounded by its room, which the member declared when it
@@ -43,7 +48,7 @@ use crate::cbor::{Reader, Writer};
 use crate::error::{Error, Result};
 use crate::leaf::Group;
 use crate::limits;
-use crate::merkle::{Hash, Proof};
+use crate::merkle::{Absence, Hash, Proof};
 use crate::types::Capability;
 
 use super::{
@@ -67,7 +72,10 @@ pub const POLICY_ROOM: &str = "policy_room";
 pub const COMPUTER_ROOM: usize = 4 * 1024 * 1024;
 
 /// The context the destinations a set is of are hashed under.
-const DESTINATIONS_CONTEXT: &str = "peerfectly policy destinations v1";
+///
+/// v2 since a destination's absence is proved: a set taken under v1 may have
+/// believed one that was not, and no store uses it again.
+const DESTINATIONS_CONTEXT: &str = "peerfectly policy destinations v2";
 
 /// The room a member declared among its capabilities; none is 0.
 #[must_use]
@@ -167,8 +175,8 @@ pub trait PolicyStore: core::fmt::Debug {
 /// A piece of a leaf, as a full member hands it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Piece<'a> {
-    /// The destination has no leaf.
-    NoLeaf(&'a Group),
+    /// The destination has no leaf, and the proof of it ([`leaf_absence`]).
+    NoLeaf(&'a Group, &'a [u8]),
     /// The head of the destination's leaf ([`leaf_head`]).
     Head(&'a Group, &'a [u8]),
     /// Entries of the leaf whose head came last ([`leaf_entries`]).
@@ -239,7 +247,10 @@ impl Taking {
         let room = store.room();
         let asked = self.next_ask().ok_or(Taken::Unproved)?;
         match (piece, asked) {
-            (Piece::NoLeaf(group), (asked, None)) if *group == asked => {
+            (Piece::NoLeaf(group, absence), (asked, None)) if *group == asked => {
+                if !absent(&self.key.root, group, absence) {
+                    return Err(Taken::Unproved);
+                }
                 store.received(piece);
                 self.next = self.next.saturating_add(1);
                 Ok(())
@@ -634,6 +645,21 @@ pub fn leaf_head(leaf: &PolicyLeaf, proof: &Proof) -> Vec<u8> {
     out.extend_from_slice(&u16::try_from(leaf.entries.len()).unwrap_or(u16::MAX).to_be_bytes());
     out.extend_from_slice(&proof);
     out
+}
+
+/// The proof that a destination has no leaf, as a full member hands it.
+#[must_use]
+pub fn leaf_absence(absence: &Absence) -> Vec<u8> {
+    let mut writer = Writer::new();
+    absence.encode(&mut writer);
+    writer.finish()
+}
+
+/// Whether `bytes` prove that `group` has no leaf under `root`.
+fn absent(root: &Hash, group: &Group, bytes: &[u8]) -> bool {
+    let mut reader = Reader::new(bytes);
+    let Ok(absence) = Absence::decode(&mut reader) else { return false };
+    reader.finish().is_ok() && absence.verifies(root, &PolicyLeaf::position(group))
 }
 
 /// One entry's canonical bytes: those the leaf's own bytes hold for it.
