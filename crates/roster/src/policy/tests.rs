@@ -325,7 +325,10 @@ fn take_in_pieces(
     let mut taking = Taking::new(store, key, destinations.to_vec())?;
     while let Some((group, from)) = taking.next_ask() {
         match (policy.leaf(&group), from) {
-            (None, _) => taking.take(store, Piece::NoLeaf(&group))?,
+            (None, _) => {
+                let absence = leaf_absence(&policy.prove_absent(&group).unwrap());
+                taking.take(store, Piece::NoLeaf(&group, &absence))?;
+            }
             (Some(full), None) => {
                 let head = leaf_head(full, &policy.prove(&group).unwrap());
                 taking.take(store, Piece::Head(&group, &head))?;
@@ -365,6 +368,41 @@ fn a_leaf_taken_in_pieces_proves_and_allows_what_the_leaf_allows() {
             assert_eq!(allowance_from(&mut store, &opener, &own), Some(whole), "{opener:?}");
         }
     }
+}
+
+/// The fuzzer's find (`policy_piece`, 2026-12-11): every destination
+/// answered as having no leaf, though two have one. Believed, the store held an
+/// empty set under the policy's root, and the board refused every opening the
+/// policy allows it until the policy changed.
+#[test]
+fn a_destination_said_to_have_no_leaf_needs_the_proof_of_it() {
+    let policy = example();
+    let own = groups(&["role:controller", "site:milano"]);
+    let destinations = governing(&own);
+    let key = StoreKey::new(policy.root(), &destinations);
+    let held = group("role:controller");
+    assert!(policy.leaf(&held).is_some() && policy.prove_absent(&held).is_none());
+    let unheld = destinations.iter().find(|group| policy.leaf(group).is_none()).unwrap().clone();
+    let absence = leaf_absence(&policy.prove_absent(&unheld).unwrap());
+
+    // No proof, or one that is not one.
+    for bytes in [&[][..], &[0xa0], &absence[..absence.len() - 1]] {
+        let mut store = MemoryStore::new(4_096);
+        let mut taking = Taking::new(&mut store, key, vec![held.clone()]).unwrap();
+        assert_eq!(taking.take(&mut store, Piece::NoLeaf(&held, bytes)), Err(Taken::Unproved));
+    }
+    // Another destination's absence, for one that has a leaf.
+    let mut store = MemoryStore::new(4_096);
+    let mut taking = Taking::new(&mut store, key, vec![held.clone()]).unwrap();
+    assert_eq!(taking.take(&mut store, Piece::NoLeaf(&held, &absence)), Err(Taken::Unproved));
+    // The real absence, under another root.
+    let other = StoreKey::new([7; 32], &destinations);
+    let mut taking = Taking::new(&mut store, other, vec![unheld.clone()]).unwrap();
+    assert_eq!(taking.take(&mut store, Piece::NoLeaf(&unheld, &absence)), Err(Taken::Unproved));
+    // And under its own, it is taken.
+    let mut taking = Taking::new(&mut store, key, vec![unheld.clone()]).unwrap();
+    assert_eq!(taking.take(&mut store, Piece::NoLeaf(&unheld, &absence)), Ok(()));
+    assert!(matches!(taking.finish(&mut store), Taken::Held { size: 0, .. }));
 }
 
 #[test]

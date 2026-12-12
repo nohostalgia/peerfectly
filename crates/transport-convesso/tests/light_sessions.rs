@@ -440,7 +440,11 @@ fn a_board_allows_what_its_own_policy_leaves_say() {
     let mut taking = Taking::new(&mut store, key, board.destinations()).unwrap();
     while let Some((destination, from)) = taking.next_ask() {
         match (policy.leaf(&destination), from) {
-            (None, _) => taking.take(&mut store, Piece::NoLeaf(&destination)).unwrap(),
+            (None, _) => {
+                let absence = policy.prove_absent(&destination).unwrap();
+                let absence = roster::policy::leaf_absence(&absence);
+                taking.take(&mut store, Piece::NoLeaf(&destination, &absence)).unwrap();
+            }
             (Some(leaf), None) => {
                 let head = roster::policy::leaf_head(leaf, &policy.prove(&destination).unwrap());
                 taking.take(&mut store, Piece::Head(&destination, &head)).unwrap();

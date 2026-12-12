@@ -53,8 +53,8 @@ use crate::merkle::{self, Hash, Proof};
 pub mod held;
 pub use held::{
     COMPUTER_ROOM, LeafVerifier, MemoryStore, POLICY_ROOM, Piece, PolicyStore, READ_BLOCK,
-    STORE_LEAF_HEAD, StoreKey, Taken, Taking, allowance_from, entry_bytes, leaf_entries, leaf_head,
-    policy_room, room_capability, split_entries,
+    STORE_LEAF_HEAD, StoreKey, Taken, Taking, allowance_from, entry_bytes, leaf_absence,
+    leaf_entries, leaf_head, policy_room, room_capability, split_entries,
 };
 
 /// The context a policy leaf's position is derived under.
@@ -534,6 +534,17 @@ impl Policy {
     pub fn prove(&self, group: &Group) -> Option<Proof> {
         let leaves = self.leaves.as_ref()?;
         leaves.contains_key(group).then(|| tree_of(leaves).prove(&PolicyLeaf::position(group)))?
+    }
+
+    /// The proof that `group` has no leaf, where this is the full form and it
+    /// has none.
+    #[must_use]
+    pub fn prove_absent(&self, group: &Group) -> Option<merkle::Absence> {
+        let leaves = self.leaves.as_ref()?;
+        if leaves.contains_key(group) {
+            return None;
+        }
+        tree_of(leaves).prove_absent(&PolicyLeaf::position(group))
     }
 
     /// Whether `leaf` is `group`'s leaf under this policy's root, by `proof`.

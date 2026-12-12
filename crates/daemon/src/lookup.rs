@@ -91,36 +91,37 @@ pub fn policy_piece(
     group: &str,
     from: Option<u16>,
 ) -> Vec<u8> {
+    // Nothing where nothing can be proved: a destination that is not one, or
+    // entries past the leaf's end. An asker takes no answer as none.
     let piece = |state: &RosterState| {
-        let Some(policy) = &state.params.policy else { return PolicyAnswer::OtherRoot };
+        let Some(policy) = &state.params.policy else { return Some(PolicyAnswer::OtherRoot) };
         if policy.root() != *root {
-            return PolicyAnswer::OtherRoot;
+            return Some(PolicyAnswer::OtherRoot);
         }
-        let Ok(group) = roster::leaf::Group::destination(group) else {
-            return PolicyAnswer::NoLeaf;
-        };
+        let group = roster::leaf::Group::destination(group).ok()?;
         let (Some(leaf), Some(proof)) = (policy.leaf(&group), policy.prove(&group)) else {
-            return PolicyAnswer::NoLeaf;
+            let absence = policy.prove_absent(&group)?;
+            return (from.is_none())
+                .then(|| PolicyAnswer::NoLeaf(roster::policy::leaf_absence(&absence)));
         };
         match from {
-            None => PolicyAnswer::Head(roster::policy::leaf_head(leaf, &proof)),
+            None => Some(PolicyAnswer::Head(roster::policy::leaf_head(leaf, &proof))),
             Some(from) => {
                 let entries = roster::policy::leaf_entries(leaf, usize::from(from), PIECE_ROOM);
-                if entries.is_empty() {
-                    return PolicyAnswer::NoLeaf;
-                }
-                PolicyAnswer::Entries(entries)
+                (!entries.is_empty()).then_some(PolicyAnswer::Entries(entries))
             }
         }
     };
+    let encoded =
+        |state: &RosterState| piece(state).map(|answer| answer.encode()).unwrap_or_default();
     // Read where it is kept, as the footing is.
     if let Some(state) = roster.held_state() {
-        return piece(state).encode();
+        return encoded(state);
     }
     roster
         .snapshot()
         .and_then(|held| roster.state_for_root(&held.body().root))
-        .map_or_else(Vec::new, |(_, state)| piece(&state).encode())
+        .map_or_else(Vec::new, |(_, state)| encoded(&state))
 }
 
 /// The evidence of the full members a full member holding `roster` hands the
@@ -451,7 +452,7 @@ mod tests {
         }
         for answer in [
             PolicyAnswer::OtherRoot,
-            PolicyAnswer::NoLeaf,
+            PolicyAnswer::NoLeaf(vec![0xa2]),
             PolicyAnswer::Head(vec![0, 1, 2]),
             PolicyAnswer::Entries(vec![0, 1, 9]),
         ] {
@@ -459,6 +460,7 @@ mod tests {
         }
         assert_eq!(PolicyAnswer::decode(&[]), None);
         assert_eq!(PolicyAnswer::decode(&[3]), None, "entries, none");
+        assert_eq!(PolicyAnswer::decode(&[1]), None, "no leaf, with no proof of it");
     }
 
     /// What a light member's engine does with a full member's pieces,
@@ -476,7 +478,9 @@ mod tests {
         while let Some((group, from)) = taking.next_ask() {
             let answer = policy_piece(roster, &key.root, group.as_str(), from);
             match PolicyAnswer::decode(&answer).unwrap() {
-                PolicyAnswer::NoLeaf => taking.take(store, Piece::NoLeaf(&group))?,
+                PolicyAnswer::NoLeaf(absence) => {
+                    taking.take(store, Piece::NoLeaf(&group, &absence))?;
+                }
                 PolicyAnswer::Head(head) => taking.take(store, Piece::Head(&group, &head))?,
                 PolicyAnswer::Entries(bytes) => taking.take(store, Piece::Entries(&bytes))?,
                 PolicyAnswer::OtherRoot => panic!("asked under the root it holds"),
@@ -587,12 +591,24 @@ mod tests {
         assert!(light.allowance_for(&mut store, &[group("role:altro")]).is_nothing());
 
         // Asked under another root, a full member says so; a group with no
-        // leaf is answered as such.
+        // leaf is answered with the proof of it, which the light member checks.
         let other = policy_piece(&roster, &[9; 32], "role:sensore", None);
         assert_eq!(PolicyAnswer::decode(&other), Some(PolicyAnswer::OtherRoot));
         let key = light.policy_key().unwrap();
         let none = policy_piece(&roster, &key.root, "role:nessuno", None);
-        assert_eq!(PolicyAnswer::decode(&none), Some(PolicyAnswer::NoLeaf));
+        let Some(PolicyAnswer::NoLeaf(absence)) = PolicyAnswer::decode(&none) else {
+            panic!("no leaf, proved")
+        };
+        let nessuno = group("role:nessuno");
+        let mut taking = roster::policy::Taking::new(
+            &mut store,
+            roster::policy::StoreKey::new(key.root, core::slice::from_ref(&nessuno)),
+            vec![nessuno.clone()],
+        )
+        .unwrap();
+        taking.take(&mut store, roster::policy::Piece::NoLeaf(&nessuno, &absence)).unwrap();
+        // Entries past a leaf's end, or of a leaf that is not there: nothing.
+        assert!(policy_piece(&roster, &key.root, "role:nessuno", Some(0)).is_empty());
     }
 
     /// The leaf of `*` governs every device: a light member in no group

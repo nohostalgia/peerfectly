@@ -533,6 +533,33 @@ impl Node {
         }
     }
 
+    /// Walks towards `key` as [`Self::prove`] does, to where its path ends
+    /// without it: `Some` with the leaf found there, if any; `None` where the
+    /// key is held, or a node cannot be read.
+    fn prove_absent(
+        &self,
+        key: &Hash,
+        depth: usize,
+        siblings: &mut Vec<Option<Hash>>,
+        source: Option<&dyn NodeSource>,
+    ) -> Option<Option<(Hash, Hash)>> {
+        if let Some(loaded) = self.read(source) {
+            return loaded.prove_absent(key, depth, siblings, source);
+        }
+        match self {
+            Self::Empty => Some(None),
+            Self::Stored(_) => None,
+            Self::Leaf { key: held, value } => (held != key).then_some(Some((*held, *value))),
+            Self::Branch { left, right, .. } => {
+                let next = depth.saturating_add(1);
+                let (towards, away) = if bit(key, depth) { (right, left) } else { (left, right) };
+                let sibling = away.hash();
+                siblings.push((sibling != EMPTY).then_some(sibling));
+                towards.prove_absent(key, next, siblings, source)
+            }
+        }
+    }
+
     fn count(&self, source: Option<&dyn NodeSource>) -> usize {
         if let Some(loaded) = self.read(source) {
             return loaded.count(source);
@@ -736,6 +763,90 @@ impl Proof {
 /// Canonical key order of an encoded proof.
 pub const PROOF_SCHEMA: &[&str] = &["bits", "depth", "hashes"];
 
+/// A proof that nothing sits at a key under some root.
+///
+/// The path towards the key, from the root down to where it ends: in an empty
+/// subtree, or at a leaf holding another key, which in a compressed tree stands
+/// where the key would. Leaves and branches hash apart and a leaf commits to its
+/// key, so neither end can be the hash of a subtree holding the key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Absence {
+    /// Each level's sibling along the key's path, top first; `None` where it
+    /// is empty.
+    pub siblings: Vec<Option<Hash>>,
+    /// The leaf the path ends at, its key and value; `None` for an empty
+    /// subtree.
+    pub end: Option<(Hash, Hash)>,
+}
+
+impl Absence {
+    /// Whether nothing sits at `key` under `root`.
+    #[must_use]
+    pub fn verifies(&self, root: &Hash, key: &Hash) -> bool {
+        if self.siblings.len() > KEY_BITS {
+            return false;
+        }
+        let mut hash = match &self.end {
+            None => EMPTY,
+            Some((held, value)) => {
+                // Another key, on the same path as far as the path goes.
+                if held == key
+                    || (0..self.siblings.len()).any(|depth| bit(held, depth) != bit(key, depth))
+                {
+                    return false;
+                }
+                leaf_hash(held, value)
+            }
+        };
+        for (depth, sibling) in self.siblings.iter().enumerate().rev() {
+            let sibling = sibling.unwrap_or(EMPTY);
+            hash = if bit(key, depth) {
+                branch_hash(&sibling, &hash)
+            } else {
+                branch_hash(&hash, &sibling)
+            };
+        }
+        hash == *root
+    }
+
+    /// Writes it: where the path ends — nothing for an empty subtree, else the
+    /// leaf's key and value — and the path, as a [`Proof`] writes its siblings.
+    pub(crate) fn encode(&self, writer: &mut crate::cbor::Writer) {
+        let mut end = Vec::new();
+        if let Some((key, value)) = &self.end {
+            end.extend_from_slice(key);
+            end.extend_from_slice(value);
+        }
+        writer.map(2);
+        writer.key("end").bytes(&end);
+        writer.key("path");
+        Proof { siblings: self.siblings.clone() }.encode(writer);
+    }
+
+    /// Reads one, refusing any second spelling of one.
+    pub(crate) fn decode(reader: &mut crate::cbor::Reader<'_>) -> crate::error::Result<Self> {
+        use crate::error::Error;
+        let mut map = reader.map(ABSENCE_SCHEMA)?;
+        let end = map.key("end")?.bytes(64, "absence end")?;
+        let end = match end.len() {
+            0 => None,
+            64 => {
+                let (key, value) = end.split_at(32);
+                let key = Hash::try_from(key).map_err(|_| Error::IdentifierLength)?;
+                let value = Hash::try_from(value).map_err(|_| Error::IdentifierLength)?;
+                Some((key, value))
+            }
+            _ => return Err(Error::NonCanonical),
+        };
+        let path = Proof::decode(map.key("path")?)?;
+        map.finish()?;
+        Ok(Self { siblings: path.siblings, end })
+    }
+}
+
+/// Canonical key order of an encoded absence.
+pub const ABSENCE_SCHEMA: &[&str] = &["end", "path"];
+
 /// A compressed sparse Merkle tree.
 ///
 /// Held in memory, or rooted in a [`NodeSource`] and loaded as walks reach
@@ -879,6 +990,14 @@ impl Tree {
     pub fn prove(&self, key: &Hash) -> Option<Proof> {
         let mut siblings = Vec::new();
         self.root.prove(key, 0, &mut siblings, self.source()).then_some(Proof { siblings })
+    }
+
+    /// A proof that nothing is at `key`, or `None` if something is.
+    #[must_use]
+    pub fn prove_absent(&self, key: &Hash) -> Option<Absence> {
+        let mut siblings = Vec::new();
+        let end = self.root.prove_absent(key, 0, &mut siblings, self.source())?;
+        Some(Absence { siblings, end })
     }
 
     /// The stored nodes changes to this tree replaced, since it was rooted in
@@ -1218,6 +1337,117 @@ mod tests {
     fn a_proof_longer_than_a_key_is_refused() {
         let proof = Proof { siblings: vec![None; KEY_BITS + 1] };
         assert_eq!(proof.root_for(&key(1), &value(1)), None);
+    }
+
+    fn absence_bytes(absence: &Absence) -> Vec<u8> {
+        let mut writer = crate::cbor::Writer::new();
+        absence.encode(&mut writer);
+        writer.finish()
+    }
+
+    fn absence_read(bytes: &[u8]) -> crate::error::Result<Absence> {
+        let mut reader = crate::cbor::Reader::new(bytes);
+        let absence = Absence::decode(&mut reader)?;
+        reader.finish()?;
+        Ok(absence)
+    }
+
+    /// Every key not in the tree proves absent, through an empty subtree or
+    /// another leaf, and its proof says nothing about any key that is there.
+    #[test]
+    fn every_key_not_held_proves_absent_and_no_held_key_does() {
+        let mut tree = Tree::new();
+        for n in 0..200 {
+            tree.insert(key(n), value(n));
+        }
+        let root = tree.root();
+        let (mut empty, mut leaf) = (0, 0);
+        for n in 200..1200 {
+            let absence = tree.prove_absent(&key(n)).unwrap();
+            assert!(absence.verifies(&root, &key(n)), "key {n}");
+            if absence.end.is_some() {
+                leaf += 1
+            } else {
+                empty += 1
+            }
+            for held in [0, 17, 199] {
+                assert!(!absence.verifies(&root, &key(held)), "{n}'s proof says {held} is absent");
+            }
+            assert_eq!(absence_read(&absence_bytes(&absence)).unwrap(), absence);
+        }
+        assert!(empty > 0 && leaf > 0, "both ends met: {empty} empty, {leaf} at a leaf");
+        for n in 0..200 {
+            assert_eq!(tree.prove_absent(&key(n)), None, "held key {n}");
+        }
+    }
+
+    /// The absence of a key that is there cannot be made up: not by a leaf's
+    /// own proof ending at itself, not by another leaf put on its path, not by
+    /// an empty end, and not under another root.
+    #[test]
+    fn an_absence_cannot_be_forged_for_a_held_key() {
+        let mut tree = Tree::new();
+        for n in 0..64 {
+            tree.insert(key(n), value(n));
+        }
+        let root = tree.root();
+        for n in 0..64 {
+            let proof = tree.prove(&key(n)).unwrap();
+            let itself =
+                Absence { siblings: proof.siblings.clone(), end: Some((key(n), value(n))) };
+            assert!(!itself.verifies(&root, &key(n)), "its own leaf as the end");
+            let empty = Absence { siblings: proof.siblings.clone(), end: None };
+            assert!(!empty.verifies(&root, &key(n)), "an empty end where it stands");
+            let other =
+                Absence { siblings: proof.siblings.clone(), end: Some((key(n + 1), value(n))) };
+            assert!(!other.verifies(&root, &key(n)), "another leaf where it stands");
+        }
+        let absence = tree.prove_absent(&key(500)).unwrap();
+        tree.insert(key(500), value(500));
+        assert!(!absence.verifies(&tree.root(), &key(500)), "a proof from before it was added");
+    }
+
+    /// The end leaf must lie on the key's path: one elsewhere is refused even
+    /// before any hash is compared.
+    #[test]
+    fn an_absence_ending_off_the_path_is_refused() {
+        let mut tree = Tree::new();
+        for n in 0..64 {
+            tree.insert(key(n), value(n));
+        }
+        let root = tree.root();
+        let target = (64..)
+            .map(key)
+            .find(|k| tree.prove_absent(k).is_some_and(|a| a.end.is_some()))
+            .unwrap();
+        let mut absence = tree.prove_absent(&target).unwrap();
+        let (held, held_value) = absence.end.unwrap();
+        let mut moved = held;
+        moved[0] ^= 0x80;
+        absence.end = Some((moved, held_value));
+        assert!(!absence.verifies(&root, &target));
+    }
+
+    #[test]
+    fn an_empty_tree_proves_every_key_absent() {
+        let tree = Tree::new();
+        let absence = tree.prove_absent(&key(1)).unwrap();
+        assert_eq!(absence, Absence { siblings: vec![], end: None });
+        assert!(absence.verifies(&EMPTY, &key(1)));
+        assert!(!absence.verifies(&leaf_hash(&key(2), &value(2)), &key(1)));
+    }
+
+    #[test]
+    fn an_absence_spelled_another_way_is_refused() {
+        assert!(crate::cbor::is_canonical_schema(ABSENCE_SCHEMA));
+        let mut writer = crate::cbor::Writer::new();
+        writer.map(2);
+        writer.key("end").bytes(&[1; 32]);
+        writer.key("path");
+        Proof { siblings: vec![] }.encode(&mut writer);
+        assert_eq!(absence_read(&writer.finish()), Err(crate::error::Error::NonCanonical));
+        let long = Absence { siblings: vec![None; KEY_BITS + 1], end: None };
+        assert!(!long.verifies(&EMPTY, &key(1)));
     }
 
     proptest! {

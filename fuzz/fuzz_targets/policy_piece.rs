@@ -71,7 +71,9 @@ fn fixture() -> Fixture {
     let mut answers = Vec::new();
     while let Some((destination, from)) = taking.next_ask() {
         let answer = match (policy.leaf(&destination), from) {
-            (None, _) => PolicyAnswer::NoLeaf,
+            (None, _) => PolicyAnswer::NoLeaf(roster::policy::leaf_absence(
+                &policy.prove_absent(&destination).expect("absent"),
+            )),
             (Some(leaf), None) => PolicyAnswer::Head(roster::policy::leaf_head(
                 leaf,
                 &policy.prove(&destination).expect("proved"),
@@ -96,7 +98,7 @@ fn take(taking: &mut Taking, store: &mut MemoryStore, bytes: &[u8]) -> bool {
     let asked = taking.next_ask().map(|(group, _)| group);
     let piece = match (&answer, &asked) {
         (PolicyAnswer::OtherRoot, _) | (_, None) => return false,
-        (PolicyAnswer::NoLeaf, Some(group)) => Piece::NoLeaf(group),
+        (PolicyAnswer::NoLeaf(absence), Some(group)) => Piece::NoLeaf(group, absence),
         (PolicyAnswer::Head(head), Some(group)) => Piece::Head(group, head),
         (PolicyAnswer::Entries(entries), _) => Piece::Entries(entries),
     };
@@ -141,8 +143,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     };
 
     let mut store = MemoryStore::new(ROOM);
-    let Ok(mut taking) = Taking::new(&mut store, fixture.key, fixture.destinations.clone())
-    else {
+    let Ok(mut taking) = Taking::new(&mut store, fixture.key, fixture.destinations.clone()) else {
         return;
     };
     for answer in &answers {
